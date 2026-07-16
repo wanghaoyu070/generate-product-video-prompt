@@ -1,6 +1,6 @@
 ---
 name: generate-product-video-prompt
-description: 根据用户上传的一张或多张同一商品参考图片，先生成固定10秒中文电商视频提示词，经用户明确确认后，将提示词与图片提交到 google_omni 视频API，监控异步任务并把成片下载到桌面。用于“根据商品图生成视频提示词”“确认生成视频”“做10秒商品展示视频”“继续查询视频任务”等请求，支持服装、鞋履、箱包、饰品、数码产品和家居用品；收费生成前必须经过固定口令确认。
+description: 根据用户上传的一张或多张同一商品参考图片，先生成固定10秒中文电商视频提示词，经用户明确确认后，将提示词与图片提交到 google_omni 视频API，监控异步任务并把成片下载到桌面。用于 macOS 或 Windows 上的“根据商品图生成视频提示词”“确认生成视频”“做10秒商品展示视频”“继续查询视频任务”等请求，支持服装、鞋履、箱包、饰品、数码产品和家居用品；收费生成前必须经过固定口令确认。
 ---
 
 # 商品视频提示词与成片生成器
@@ -44,21 +44,28 @@ description: 根据用户上传的一张或多张同一商品参考图片，先�
    - 生成该提示词时对应的 1～7 张本地商品图片；
    - 所有图片仍可读取。
 2. 完整读取 [references/video-api.md](references/video-api.md)。
-3. 将最新版提示词写入临时 UTF-8 文本文件，不得把 API 密钥写入文件、命令日志或回复。
-4. 先运行脚本的 `preflight` 子命令。预检失败时停止，不得创建任务。
-5. 预检通过后运行 `execute` 子命令，并原样传入固定确认口令、提示词文件和对应图片：
+3. 判断当前系统并选择 Python 命令：macOS 优先使用 `python3`，Windows 优先使用 `py -3`，不可用时再寻找 `python`。
+4. 将最新版提示词写入系统临时目录中的 UTF-8 文本文件，不得把 API 密钥写入文件、命令日志或回复。
+5. 先运行脚本的 `preflight` 子命令。预检会自动准备并缓存 Cloudflare 官方 `cloudflared`，不得要求用户手动安装 cloudflared 或 FFmpeg。预检失败时停止，不得创建任务。若缺少密钥，要求用户在本机终端运行 `configure-key`；不得让用户在对话中粘贴密钥。
+6. 预检通过后运行 `execute` 子命令，并原样传入固定确认口令、提示词文件和对应图片。脚本会自动识别 macOS 或 Windows 桌面路径：
 
 ```bash
 python3 "$HOME/.codex/skills/generate-product-video-prompt/scripts/generate_video.py" execute \
   --prompt-file /tmp/product-video-prompt.txt \
   --images /absolute/image-1.jpg /absolute/image-2.jpg \
-  --confirmation 确认生成视频 \
-  --output-dir "$HOME/Desktop"
+  --confirmation 确认生成视频
 ```
 
-6. 运行期间关注脚本输出的 `TASK_ID=`、`STATUS=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒向用户提供一次简短进度更新。
-7. 成功后报告桌面成片的可点击绝对路径。失败或超时时报告任务 ID 和错误，不得重新提交。
-8. 无论成功、失败或中断，都删除临时提示词文件；执行脚本会负责关闭临时图片隧道并清理暂存图片。
+```powershell
+py -3 "$HOME\.codex\skills\generate-product-video-prompt\scripts\generate_video.py" execute `
+  --prompt-file "$env:TEMP\product-video-prompt.txt" `
+  --images "C:\absolute\image-1.jpg" "C:\absolute\image-2.jpg" `
+  --confirmation 确认生成视频
+```
+
+7. 运行期间关注脚本输出的 `TASK_ID=`、`STATUS=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒向用户提供一次简短进度更新。
+8. 成功后报告桌面成片的可点击绝对路径。失败或超时时报告任务 ID 和错误，不得重新提交。
+9. 无论成功、失败或中断，都删除临时提示词文件；执行脚本会负责关闭临时图片隧道并清理暂存图片。
 
 ## 恢复已有任务
 
@@ -66,11 +73,14 @@ python3 "$HOME/.codex/skills/generate-product-video-prompt/scripts/generate_vide
 
 ```bash
 python3 "$HOME/.codex/skills/generate-product-video-prompt/scripts/generate_video.py" resume \
-  --task-id <TASK_ID> \
-  --output-dir "$HOME/Desktop"
+  --task-id <TASK_ID>
 ```
 
-恢复查询不得调用创建任务接口。若状态成功，下载并验证视频；若仍在处理，继续轮询至完成或超时。
+Windows 使用同一 `resume` 子命令并通过 `py -3` 运行。恢复查询不得调用创建任务接口。若状态成功，下载并验证视频；若仍在处理，继续轮询至完成或超时。
+
+## 首次密钥配置
+
+安装 Skill 后，用户唯一需要手动配置的内容是 API Key。脚本提供跨平台的 `configure-key` 子命令：macOS 写入当前用户钥匙串；Windows 使用当前用户 DPAPI 加密后写入 `%APPDATA%\generate-product-video-prompt\api-key.dpapi`。环境变量 `WUYINKEJI_API_KEY` 始终具有最高优先级。密钥配置只在用户自己的本机终端完成，不得保存到 Skill、Git 或对话内容。
 
 ## 用户补充要求
 

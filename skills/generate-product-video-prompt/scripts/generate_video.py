@@ -12,12 +12,14 @@ import http.server
 import json
 import os
 from pathlib import Path
+import platform
 import queue
 import re
 import signal
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -29,6 +31,8 @@ import uuid
 SUBMIT_URL = "https://api.wuyinkeji.com/api/async/video_google_omni"
 DETAIL_URL = "https://api.wuyinkeji.com/api/async/detail"
 KEYCHAIN_SERVICE = "codex.wuyinkeji.google-omni"
+WINDOWS_SECRET_DIR = "generate-product-video-prompt"
+WINDOWS_SECRET_FILE = "api-key.dpapi"
 CONFIRMATION_PHRASE = "确认生成视频"
 PROMPT_PREFIX = "请严格基于本次上传的商品参考图片进行视频生成。"
 MAX_IMAGES = 7
@@ -37,6 +41,9 @@ VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"}
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_TIMEOUT = 30 * 60
+CLOUDFLARED_RELEASE_BASE = (
+    "https://github.com/cloudflare/cloudflared/releases/latest/download"
+)
 
 
 class VideoGenerationError(RuntimeError):
@@ -47,11 +54,7 @@ def emit(name: str, value: object) -> None:
     print(f"{name}={value}", flush=True)
 
 
-def resolve_api_key() -> tuple[str, str]:
-    env_key = os.environ.get("WUYINKEJI_API_KEY", "").strip()
-    if env_key:
-        return env_key, "environment"
-
+def _macos_keychain_api_key() -> str:
     security = shutil.which("security")
     if not security:
         raise VideoGenerationError("找不到 macOS security 命令，无法读取 API 密钥。")
@@ -72,15 +75,373 @@ def resolve_api_key() -> tuple[str, str]:
     key = result.stdout.strip()
     if result.returncode != 0 or not key:
         raise VideoGenerationError(
-            f"钥匙串中没有服务 {KEYCHAIN_SERVICE!r} 的 API 密钥。"
+            f"钥匙串中没有服务 {KEYCHAIN_SERVICE!r} 的 API 密钥；请先运行 configure-key。"
         )
-    return key, "keychain"
+    return key
+
+
+def _windows_secret_path() -> Path:
+    appdata = os.environ.get("APPDATA", "").strip()
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return base / WINDOWS_SECRET_DIR / WINDOWS_SECRET_FILE
+
+
+def _windows_dpapi_transform(data: bytes, *, protect: bool) -> bytes:
+    if platform.system() != "Windows":
+        raise VideoGenerationError("Windows DPAPI 只能在 Windows 上使用。")
+
+    import ctypes
+    from ctypes import wintypes
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+    input_buffer = ctypes.create_string_buffer(data, len(data) + 1)
+    input_blob = DataBlob(
+        len(data), ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte))
+    )
+    output_blob = DataBlob()
+    crypt32 = ctypes.WinDLL("Crypt32.dll", use_last_error=True)
+    kernel32 = ctypes.WinDLL("Kernel32.dll", use_last_error=True)
+    flags = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
+
+    if protect:
+        function = crypt32.CryptProtectData
+        function.argtypes = [
+            ctypes.POINTER(DataBlob),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DataBlob),
+        ]
+        arguments = (
+            ctypes.byref(input_blob),
+            "Codex product video API key",
+            None,
+            None,
+            None,
+            flags,
+            ctypes.byref(output_blob),
+        )
+    else:
+        function = crypt32.CryptUnprotectData
+        function.argtypes = [
+            ctypes.POINTER(DataBlob),
+            ctypes.c_void_p,
+            ctypes.POINTER(DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DataBlob),
+        ]
+        arguments = (
+            ctypes.byref(input_blob),
+            None,
+            None,
+            None,
+            None,
+            flags,
+            ctypes.byref(output_blob),
+        )
+
+    function.restype = wintypes.BOOL
+    if not function(*arguments):
+        error = ctypes.get_last_error()
+        raise VideoGenerationError(
+            f"Windows DPAPI 操作失败：{ctypes.FormatError(error).strip()}"
+        )
+    try:
+        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
+    finally:
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree(ctypes.cast(output_blob.pbData, ctypes.c_void_p))
+
+
+def _windows_dpapi_protect(data: bytes) -> bytes:
+    return _windows_dpapi_transform(data, protect=True)
+
+
+def _windows_dpapi_unprotect(data: bytes) -> bytes:
+    return _windows_dpapi_transform(data, protect=False)
+
+
+def configure_api_key(api_key: str | None = None) -> str:
+    key = api_key if api_key is not None else getpass.getpass("Wuyinkeji API key: ")
+    key = key.strip()
+    if not key:
+        raise VideoGenerationError("API 密钥不能为空。")
+
+    system = platform.system()
+    if system == "Darwin":
+        security = shutil.which("security")
+        if not security:
+            raise VideoGenerationError("找不到 macOS security 命令。")
+        result = subprocess.run(
+            [
+                security,
+                "add-generic-password",
+                "-U",
+                "-a",
+                getpass.getuser(),
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-w",
+                key,
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise VideoGenerationError(result.stderr.strip() or "写入 macOS 钥匙串失败。")
+        source = "macos-keychain"
+    elif system == "Windows":
+        secret_path = _windows_secret_path()
+        secret_path.parent.mkdir(parents=True, exist_ok=True)
+        secret_path.write_bytes(_windows_dpapi_protect(key.encode("utf-8")))
+        source = "windows-dpapi"
+    else:
+        raise VideoGenerationError(
+            "当前系统不支持持久密钥存储；请设置 WUYINKEJI_API_KEY 环境变量。"
+        )
+    emit("KEY_STORED", source)
+    return source
+
+
+def resolve_api_key() -> tuple[str, str]:
+    env_key = os.environ.get("WUYINKEJI_API_KEY", "").strip()
+    if env_key:
+        return env_key, "environment"
+
+    system = platform.system()
+    if system == "Darwin":
+        return _macos_keychain_api_key(), "macos-keychain"
+    if system == "Windows":
+        secret_path = _windows_secret_path()
+        if not secret_path.is_file():
+            raise VideoGenerationError(
+                f"没有找到 Windows DPAPI 密钥文件 {secret_path}；请先运行 configure-key。"
+            )
+        try:
+            key = _windows_dpapi_unprotect(secret_path.read_bytes()).decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise VideoGenerationError("Windows DPAPI 密钥文件无法读取或已损坏。") from exc
+        if not key:
+            raise VideoGenerationError("Windows DPAPI 密钥为空；请重新运行 configure-key。")
+        return key, "windows-dpapi"
+    raise VideoGenerationError(
+        "未配置 API 密钥；请设置 WUYINKEJI_API_KEY 环境变量。"
+    )
+
+
+def _windows_desktop_dir() -> Path:
+    if platform.system() != "Windows":
+        raise VideoGenerationError("Windows 已知文件夹 API 只能在 Windows 上使用。")
+
+    import ctypes
+
+    class Guid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    value = uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")
+    guid = Guid(
+        value.time_low,
+        value.time_mid,
+        value.time_hi_version,
+        (ctypes.c_ubyte * 8)(*value.bytes[8:]),
+    )
+    path_pointer = ctypes.c_wchar_p()
+    shell32 = ctypes.WinDLL("Shell32.dll", use_last_error=True)
+    ole32 = ctypes.WinDLL("Ole32.dll", use_last_error=True)
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(Guid),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    result = shell32.SHGetKnownFolderPath(
+        ctypes.byref(guid), 0, None, ctypes.byref(path_pointer)
+    )
+    if result != 0 or not path_pointer.value:
+        raise OSError(result, "SHGetKnownFolderPath failed")
+    try:
+        return Path(path_pointer.value)
+    finally:
+        ole32.CoTaskMemFree(ctypes.cast(path_pointer, ctypes.c_void_p))
+
+
+def default_output_dir() -> Path:
+    if platform.system() == "Windows":
+        try:
+            return _windows_desktop_dir()
+        except (OSError, AttributeError, TypeError, ValueError, VideoGenerationError):
+            profile = os.environ.get("USERPROFILE", "").strip()
+            return (Path(profile) if profile else Path.home()) / "Desktop"
+    return Path.home() / "Desktop"
 
 
 def require_commands(commands: Sequence[str]) -> None:
     missing = [command for command in commands if not shutil.which(command)]
     if missing:
         raise VideoGenerationError("缺少必需命令：" + ", ".join(missing))
+
+
+def _dependency_cache_dir(system: str | None = None) -> Path:
+    current_system = system or platform.system()
+    if current_system == "Windows":
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_appdata) if local_appdata else Path.home() / "AppData" / "Local"
+        return base / WINDOWS_SECRET_DIR / "bin"
+    if current_system == "Darwin":
+        return Path.home() / "Library" / "Caches" / WINDOWS_SECRET_DIR / "bin"
+    return Path.home() / ".cache" / WINDOWS_SECRET_DIR / "bin"
+
+
+def _cloudflared_asset_name(
+    system: str | None = None, machine: str | None = None
+) -> str:
+    current_system = system or platform.system()
+    current_machine = (machine or platform.machine()).lower()
+    if current_machine in {"arm64", "aarch64"}:
+        architecture = "arm64"
+    elif current_machine in {"amd64", "x86_64"}:
+        architecture = "amd64"
+    elif current_machine in {"x86", "i386", "i686"}:
+        architecture = "386"
+    else:
+        raise VideoGenerationError(f"不支持的处理器架构：{current_machine or '未知'}")
+
+    if current_system == "Darwin":
+        if architecture == "386":
+            raise VideoGenerationError("Cloudflare 不提供 32 位 macOS 版本。")
+        return f"cloudflared-darwin-{architecture}.tgz"
+    if current_system == "Windows":
+        # Cloudflare does not currently publish a Windows ARM64 executable.
+        # Windows 11 on ARM can run the amd64 build through x64 emulation.
+        if architecture == "arm64":
+            architecture = "amd64"
+        return f"cloudflared-windows-{architecture}.exe"
+    raise VideoGenerationError("自动配置 cloudflared 目前仅支持 macOS 和 Windows。")
+
+
+def _cached_cloudflared_path(system: str | None = None) -> Path:
+    current_system = system or platform.system()
+    filename = "cloudflared.exe" if current_system == "Windows" else "cloudflared"
+    return _dependency_cache_dir(current_system) / filename
+
+
+def _cloudflared_works(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        result = subprocess.run(
+            [str(path), "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _download_cloudflared(destination: Path) -> None:
+    require_commands(["curl"])
+    system = platform.system()
+    asset = _cloudflared_asset_name(system, platform.machine())
+    url = f"{CLOUDFLARED_RELEASE_BASE}/{asset}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(
+        prefix="cloudflared-download-", dir=str(destination.parent)
+    ) as temp_name:
+        temp_dir = Path(temp_name)
+        archive = temp_dir / asset
+        result = subprocess.run(
+            [
+                "curl",
+                "-L",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "--output",
+                str(archive),
+                url,
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0 or not archive.is_file() or archive.stat().st_size == 0:
+            detail = result.stderr.strip() or "下载文件为空。"
+            raise VideoGenerationError(f"无法从 Cloudflare 官方 Release 下载依赖：{detail}")
+
+        candidate = temp_dir / ("cloudflared.exe" if system == "Windows" else "cloudflared")
+        if system == "Windows":
+            shutil.copy2(archive, candidate)
+        else:
+            try:
+                with tarfile.open(archive, "r:gz") as package:
+                    member = next(
+                        (
+                            item
+                            for item in package.getmembers()
+                            if item.isfile() and Path(item.name).name == "cloudflared"
+                        ),
+                        None,
+                    )
+                    if member is None:
+                        raise VideoGenerationError("Cloudflare 官方压缩包中没有 cloudflared。")
+                    source = package.extractfile(member)
+                    if source is None:
+                        raise VideoGenerationError("无法读取 cloudflared 压缩包。")
+                    with candidate.open("wb") as target:
+                        shutil.copyfileobj(source, target)
+            except (tarfile.TarError, OSError) as exc:
+                raise VideoGenerationError(f"无法解压 cloudflared：{exc}") from exc
+            candidate.chmod(0o755)
+
+        if not _cloudflared_works(candidate):
+            raise VideoGenerationError("下载的 cloudflared 无法通过版本校验。")
+        os.replace(candidate, destination)
+        if system != "Windows":
+            destination.chmod(0o755)
+
+
+def ensure_cloudflared() -> tuple[Path, str]:
+    system_binary = shutil.which("cloudflared")
+    if system_binary:
+        system_path = Path(system_binary)
+        if _cloudflared_works(system_path):
+            return system_path, "system"
+
+    cached_path = _cached_cloudflared_path()
+    if _cloudflared_works(cached_path):
+        return cached_path, "cache"
+
+    _download_cloudflared(cached_path)
+    if not _cloudflared_works(cached_path):
+        raise VideoGenerationError("自动配置的 cloudflared 无法使用。")
+    return cached_path, "downloaded"
 
 
 def validate_images(image_args: Sequence[str]) -> list[Path]:
@@ -154,7 +515,7 @@ def curl_json(
     for attempt in range(1, attempts + 1):
         command = [
             "curl",
-            "--fail-with-body",
+            "--fail",
             "--silent",
             "--show-error",
             "--max-time",
@@ -349,10 +710,35 @@ def _unique_output_path(output_dir: Path, suffix: str) -> Path:
         index += 1
 
 
-def validate_video_file(path: Path) -> float:
+def _validate_video_signature(path: Path) -> None:
+    if path.stat().st_size < 1024:
+        raise VideoGenerationError("下载文件过小，不是有效视频。")
+    with path.open("rb") as handle:
+        head = handle.read(1024 * 1024)
+        if path.stat().st_size > len(head):
+            handle.seek(max(path.stat().st_size - 1024 * 1024, 0))
+            tail = handle.read(1024 * 1024)
+        else:
+            tail = b""
+
+    sample = head + tail
+    is_iso_media = len(head) >= 12 and head[4:8] == b"ftyp" and (
+        b"moov" in sample or b"mdat" in sample
+    )
+    is_ebml = head.startswith(b"\x1aE\xdf\xa3")
+    is_avi = len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI "
+    if not (is_iso_media or is_ebml or is_avi):
+        raise VideoGenerationError("下载文件没有可识别的视频容器特征。")
+
+
+def validate_video_file(path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        _validate_video_signature(path)
+        return None
     result = subprocess.run(
         [
-            "ffprobe",
+            ffprobe,
             "-v",
             "error",
             "-show_entries",
@@ -389,7 +775,7 @@ def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
                 [
                     "curl",
                     "-L",
-                    "--fail-with-body",
+                    "--fail",
                     "--silent",
                     "--show-error",
                     "--max-time",
@@ -412,7 +798,10 @@ def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
 
         duration = validate_video_file(part_path)
         os.replace(part_path, output_path)
-        emit("VIDEO_DURATION", f"{duration:.3f}")
+        if duration is None:
+            emit("VIDEO_VALIDATION", "container-signature")
+        else:
+            emit("VIDEO_DURATION", f"{duration:.3f}")
         emit("OUTPUT_PATH", output_path)
         return output_path
     finally:
@@ -475,8 +864,41 @@ def _verify_public_url(url: str, attempts: int = 6) -> None:
     raise VideoGenerationError(f"临时图片公网验证失败：{last_error or url}")
 
 
+def _cloudflared_popen_kwargs(system: str | None = None) -> dict[str, Any]:
+    current_system = system or platform.system()
+    if current_system == "Windows":
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        }
+    return {"start_new_session": True}
+
+
+def _stop_cloudflared(
+    process: subprocess.Popen[str], system: str | None = None
+) -> None:
+    if process.poll() is not None:
+        return
+    current_system = system or platform.system()
+    try:
+        if current_system == "Windows":
+            process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+        process.wait(timeout=5)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        if process.poll() is None:
+            if current_system == "Windows":
+                process.kill()
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+
 @contextlib.contextmanager
-def temporary_public_images(images: Sequence[Path]) -> Iterator[list[str]]:
+def temporary_public_images(
+    images: Sequence[Path], cloudflared: Path | None = None
+) -> Iterator[list[str]]:
+    cloudflared_path = cloudflared or ensure_cloudflared()[0]
     with tempfile.TemporaryDirectory(prefix="codex-product-video-images-") as temp_name:
         stage_dir = Path(temp_name)
         staged: list[Path] = []
@@ -496,7 +918,7 @@ def temporary_public_images(images: Sequence[Path]) -> Iterator[list[str]]:
         try:
             process = subprocess.Popen(
                 [
-                    "cloudflared",
+                    str(cloudflared_path),
                     "tunnel",
                     "--config",
                     os.devnull,
@@ -509,8 +931,10 @@ def temporary_public_images(images: Sequence[Path]) -> Iterator[list[str]]:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
-                start_new_session=True,
+                **_cloudflared_popen_kwargs(),
             )
             output_queue: queue.Queue[str] = queue.Queue()
 
@@ -528,13 +952,8 @@ def temporary_public_images(images: Sequence[Path]) -> Iterator[list[str]]:
             emit("IMAGE_TUNNEL", "ready")
             yield urls
         finally:
-            if process is not None and process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
+            if process is not None:
+                _stop_cloudflared(process)
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=5)
@@ -543,25 +962,29 @@ def temporary_public_images(images: Sequence[Path]) -> Iterator[list[str]]:
             emit("IMAGE_TUNNEL", "closed")
 
 
-def run_preflight(image_args: Sequence[str], output_arg: str, *, announce: bool = True) -> tuple[list[Path], Path, str]:
-    require_commands(["curl", "cloudflared", "ffprobe"])
+def run_preflight(
+    image_args: Sequence[str], output_arg: str, *, announce: bool = True
+) -> tuple[list[Path], Path, str, Path]:
+    require_commands(["curl"])
     images = validate_images(image_args)
     output_dir = validate_output_dir(output_arg)
     api_key, key_source = resolve_api_key()
+    cloudflared, cloudflared_source = ensure_cloudflared()
     if announce:
         emit("PREFLIGHT_OK", 1)
         emit("IMAGE_COUNT", len(images))
         emit("OUTPUT_DIR", output_dir)
         emit("KEY_SOURCE", key_source)
-    return images, output_dir, api_key
+        emit("CLOUDFLARED_SOURCE", cloudflared_source)
+    return images, output_dir, api_key, cloudflared
 
 
 def execute(args: argparse.Namespace) -> Path:
     if args.confirmation != CONFIRMATION_PHRASE:
         raise VideoGenerationError(f"必须提供精确确认口令：{CONFIRMATION_PHRASE}")
     prompt = read_prompt(args.prompt_file)
-    images, output_dir, api_key = run_preflight(args.images, args.output_dir)
-    with temporary_public_images(images) as image_urls:
+    images, output_dir, api_key, cloudflared = run_preflight(args.images, args.output_dir)
+    with temporary_public_images(images, cloudflared) as image_urls:
         task_id = submit_task(
             api_key=api_key,
             prompt=prompt,
@@ -580,7 +1003,7 @@ def execute(args: argparse.Namespace) -> Path:
 
 
 def resume(args: argparse.Namespace) -> Path:
-    require_commands(["curl", "ffprobe"])
+    require_commands(["curl"])
     output_dir = validate_output_dir(args.output_dir)
     api_key, key_source = resolve_api_key()
     emit("KEY_SOURCE", key_source)
@@ -601,15 +1024,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    subparsers.add_parser(
+        "configure-key", help="安全保存 API 密钥（macOS Keychain / Windows DPAPI）"
+    )
+
     preflight_parser = subparsers.add_parser("preflight", help="无费用预检")
     preflight_parser.add_argument("--images", nargs="+", required=True)
-    preflight_parser.add_argument("--output-dir", default=str(Path.home() / "Desktop"))
+    preflight_parser.add_argument("--output-dir", default=str(default_output_dir()))
 
     execute_parser = subparsers.add_parser("execute", help="确认后创建并监控视频任务")
     execute_parser.add_argument("--prompt-file", required=True)
     execute_parser.add_argument("--images", nargs="+", required=True)
     execute_parser.add_argument("--confirmation", required=True)
-    execute_parser.add_argument("--output-dir", default=str(Path.home() / "Desktop"))
+    execute_parser.add_argument("--output-dir", default=str(default_output_dir()))
     execute_parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
     execute_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     execute_parser.add_argument(
@@ -621,7 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     resume_parser = subparsers.add_parser("resume", help="只恢复查询与下载，不创建任务")
     resume_parser.add_argument("--task-id", required=True)
-    resume_parser.add_argument("--output-dir", default=str(Path.home() / "Desktop"))
+    resume_parser.add_argument("--output-dir", default=str(default_output_dir()))
     resume_parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
     resume_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     resume_parser.add_argument(
@@ -633,7 +1060,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "preflight":
+        if args.command == "configure-key":
+            configure_api_key()
+        elif args.command == "preflight":
             run_preflight(args.images, args.output_dir)
         elif args.command == "execute":
             execute(args)

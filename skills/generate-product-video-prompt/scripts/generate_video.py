@@ -50,6 +50,19 @@ class VideoGenerationError(RuntimeError):
     """Expected, user-facing workflow error."""
 
 
+def _configure_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+_configure_console_utf8()
+
+
 def emit(name: str, value: object) -> None:
     print(f"{name}={value}", flush=True)
 
@@ -69,6 +82,8 @@ def _macos_keychain_api_key() -> str:
             "-w",
         ],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=False,
     )
@@ -194,6 +209,8 @@ def configure_api_key(api_key: str | None = None) -> str:
                 key,
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -388,6 +405,8 @@ def _download_cloudflared(destination: Path) -> None:
                 url,
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -534,6 +553,8 @@ def curl_json(
             command,
             input=body,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -748,6 +769,8 @@ def validate_video_file(path: Path) -> float | None:
             str(path),
         ],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=False,
     )
@@ -785,6 +808,8 @@ def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
                     url,
                 ],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -853,6 +878,8 @@ def _verify_public_url(url: str, attempts: int = 6) -> None:
                 url,
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )

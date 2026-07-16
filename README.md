@@ -36,7 +36,8 @@ Install the skill from https://github.com/wanghaoyu070/generate-product-video-pr
 ```bash
 python3 "${CODEX_HOME:-$HOME/.codex}/skills/.system/skill-installer/scripts/install-skill-from-github.py" \
   --repo wanghaoyu070/generate-product-video-prompt \
-  --path skills/generate-product-video-prompt
+  --path skills/generate-product-video-prompt \
+  --method git
 ```
 
 安装完成后，该 Skill 会在下一轮 Codex 对话中可用。

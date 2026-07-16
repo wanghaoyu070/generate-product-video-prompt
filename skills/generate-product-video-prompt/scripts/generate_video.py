@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import contextlib
 import datetime as dt
 import functools
 import getpass
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -23,7 +25,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, NamedTuple, Sequence
 from urllib.parse import quote, urlencode, urlparse
 import uuid
 
@@ -41,6 +43,12 @@ VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"}
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_TIMEOUT = 30 * 60
+AUDIO_SAMPLE_RATE = 16000
+AUDIO_MIN_DURATION = 9.8
+AUDIO_QUIET_DBFS = -40.0
+AUDIO_ADJACENT_JUMP_DB = 12.0
+AUDIO_FRONT_BACK_GAP_DB = 8.0
+AUDIO_CLIPPING_DBFS = -0.1
 CLOUDFLARED_RELEASE_BASE = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download"
 )
@@ -48,6 +56,14 @@ CLOUDFLARED_RELEASE_BASE = (
 
 class VideoGenerationError(RuntimeError):
     """Expected, user-facing workflow error."""
+
+
+class AudioQAResult(NamedTuple):
+    track: str
+    duration: float | None
+    qa: str
+    warnings: tuple[str, ...]
+    rms_levels: tuple[float, ...] = ()
 
 
 def _configure_console_utf8() -> None:
@@ -785,6 +801,246 @@ def validate_video_file(path: Path) -> float | None:
     return duration
 
 
+def _dbfs(value: float) -> float:
+    if value <= 0:
+        return float("-inf")
+    return 20.0 * math.log10(value)
+
+
+def _pcm_audio_metrics(
+    pcm: bytes, sample_rate: int = AUDIO_SAMPLE_RATE
+) -> tuple[list[float], float, float]:
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    samples = array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    duration = len(samples) / sample_rate
+    full_seconds = len(samples) // sample_rate
+    levels: list[float] = []
+    for index in range(full_seconds):
+        chunk = samples[index * sample_rate : (index + 1) * sample_rate]
+        if not chunk:
+            continue
+        mean_square = sum(sample * sample for sample in chunk) / len(chunk)
+        levels.append(_dbfs(math.sqrt(mean_square) / 32768.0))
+    peak = max((abs(sample) for sample in samples), default=0) / 32768.0
+    return levels, duration, _dbfs(peak)
+
+
+def _evaluate_audio_metrics(
+    levels: Sequence[float], duration: float, peak_dbfs: float
+) -> list[str]:
+    warnings: list[str] = []
+    if duration < AUDIO_MIN_DURATION:
+        warnings.append(f"音轨仅 {duration:.3f} 秒，短于 {AUDIO_MIN_DURATION:.1f} 秒")
+
+    quiet_seconds = [index for index, level in enumerate(levels) if level < AUDIO_QUIET_DBFS]
+    if quiet_seconds:
+        ranges = ",".join(f"{index}～{index + 1}秒" for index in quiet_seconds)
+        warnings.append(f"整秒响度低于 {AUDIO_QUIET_DBFS:.0f} dBFS：{ranges}")
+
+    jumps = [
+        index
+        for index in range(1, len(levels))
+        if abs(levels[index] - levels[index - 1]) > AUDIO_ADJACENT_JUMP_DB
+    ]
+    if jumps:
+        ranges = ",".join(f"{index - 1}～{index + 1}秒" for index in jumps)
+        warnings.append(f"相邻秒响度跳变超过 {AUDIO_ADJACENT_JUMP_DB:.0f} dB：{ranges}")
+
+    if len(levels) >= 10:
+        front = sum(levels[:6]) / 6
+        back = sum(levels[6:10]) / 4
+        gap = abs(front - back)
+        if gap > AUDIO_FRONT_BACK_GAP_DB:
+            warnings.append(
+                f"前6秒与后4秒平均响度相差 {gap:.1f} dB，"
+                f"超过 {AUDIO_FRONT_BACK_GAP_DB:.0f} dB"
+            )
+
+    if peak_dbfs > AUDIO_CLIPPING_DBFS:
+        warnings.append(f"峰值 {peak_dbfs:.2f} dBFS，存在爆音风险")
+    return warnings
+
+
+def _decode_audio_with_ffmpeg(path: Path, ffmpeg: str) -> bytes:
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise VideoGenerationError(detail or "ffmpeg 无法解码音轨。")
+    return result.stdout
+
+
+def _probe_audio_with_ffprobe(
+    path: Path, ffprobe: str
+) -> tuple[bool, float | None, float | None, int | None]:
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=start_time,duration,channels",
+            "-of",
+            "json",
+            str(path),
+        ],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False, None, None, None
+    try:
+        streams = json.loads(result.stdout).get("streams", [])
+    except (AttributeError, json.JSONDecodeError):
+        return False, None, None, None
+    if not streams or not isinstance(streams[0], dict):
+        return False, None, None, None
+    stream = streams[0]
+    try:
+        duration = float(stream.get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    try:
+        start_time = float(stream.get("start_time"))
+    except (TypeError, ValueError):
+        start_time = None
+    try:
+        channels = int(stream.get("channels"))
+    except (TypeError, ValueError):
+        channels = None
+    return True, duration, start_time, channels
+
+
+def _basic_audio_track_marker(path: Path) -> bool:
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        head = handle.read(2 * 1024 * 1024)
+        if size > len(head):
+            handle.seek(max(size - 2 * 1024 * 1024, 0))
+            tail = handle.read(2 * 1024 * 1024)
+        else:
+            tail = b""
+    sample = head + tail
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return b"soun" in sample
+    if head.startswith(b"\x1aE\xdf\xa3"):
+        return any(marker in sample for marker in (b"A_AAC", b"A_OPUS", b"A_VORBIS"))
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return b"auds" in sample
+    return False
+
+
+def analyze_audio(path: Path) -> AudioQAResult:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            pcm = _decode_audio_with_ffmpeg(path, ffmpeg)
+        except (OSError, subprocess.TimeoutExpired, VideoGenerationError) as exc:
+            marker_present = _basic_audio_track_marker(path)
+            return AudioQAResult(
+                track="unknown" if marker_present else "absent",
+                duration=None,
+                qa="warning",
+                warnings=(
+                    f"无法解码音轨：{exc}"
+                    if marker_present
+                    else "成片没有可识别的音轨",
+                ),
+            )
+        if not pcm:
+            return AudioQAResult(
+                track="absent",
+                duration=0.0,
+                qa="warning",
+                warnings=("成片没有可解码的音轨",),
+            )
+        levels, duration, peak_dbfs = _pcm_audio_metrics(pcm)
+        warnings = _evaluate_audio_metrics(levels, duration, peak_dbfs)
+        return AudioQAResult(
+            track="present",
+            duration=duration,
+            qa="warning" if warnings else "pass",
+            warnings=tuple(warnings),
+            rms_levels=tuple(levels),
+        )
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        present, duration, start_time, channels = _probe_audio_with_ffprobe(path, ffprobe)
+        if not present:
+            return AudioQAResult(
+                track="absent",
+                duration=duration,
+                qa="warning",
+                warnings=("成片没有音轨",),
+            )
+        warnings: list[str] = []
+        if duration is not None and duration < AUDIO_MIN_DURATION:
+            warnings.append(f"音轨仅 {duration:.3f} 秒，短于 {AUDIO_MIN_DURATION:.1f} 秒")
+        if start_time is not None and start_time > 0.1:
+            warnings.append(f"音轨延迟到 {start_time:.3f} 秒才开始")
+        if channels is not None and channels < 1:
+            warnings.append("音轨声道数无效")
+        warnings.append("系统未安装 ffmpeg，已跳过逐秒响度检测")
+        return AudioQAResult(
+            track="present",
+            duration=duration,
+            qa="warning" if len(warnings) > 1 else "skipped",
+            warnings=tuple(warnings),
+        )
+
+    present = _basic_audio_track_marker(path)
+    if not present:
+        return AudioQAResult(
+            track="absent",
+            duration=None,
+            qa="warning",
+            warnings=("容器中没有识别到音轨标记",),
+        )
+    return AudioQAResult(
+        track="present",
+        duration=None,
+        qa="skipped",
+        warnings=("系统未安装 ffmpeg/ffprobe，仅完成容器音轨标记检查",),
+    )
+
+
+def emit_audio_qa(result: AudioQAResult) -> None:
+    emit("AUDIO_TRACK", result.track)
+    emit("AUDIO_DURATION", f"{result.duration:.3f}" if result.duration is not None else "unknown")
+    emit("AUDIO_QA", result.qa)
+    emit("AUDIO_WARNING", "；".join(result.warnings) if result.warnings else "none")
+
+
 def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
     suffix = _video_suffix(url)
     output_path = _unique_output_path(output_dir, suffix)
@@ -822,11 +1078,13 @@ def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
             raise VideoGenerationError(last_error or "视频下载失败。")
 
         duration = validate_video_file(part_path)
+        audio_qa = analyze_audio(part_path)
         os.replace(part_path, output_path)
         if duration is None:
             emit("VIDEO_VALIDATION", "container-signature")
         else:
             emit("VIDEO_DURATION", f"{duration:.3f}")
+        emit_audio_qa(audio_qa)
         emit("OUTPUT_PATH", output_path)
         return output_path
     finally:

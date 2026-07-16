@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import datetime as dt
 import importlib.util
 import json
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 
 SCRIPT_PATH = Path(__file__).with_name("generate_video.py")
+PROMPT_SPEC_PATH = SCRIPT_PATH.parent.parent / "references" / "video-prompt-spec.md"
 SPEC = importlib.util.spec_from_file_location("generate_video", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 gv = importlib.util.module_from_spec(SPEC)
@@ -142,6 +144,27 @@ class GenerateVideoTests(unittest.TestCase):
         with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
             gv.read_prompt(str(prompt))
 
+    def test_prompt_spec_requires_continuous_audio_for_every_segment(self) -> None:
+        spec = PROMPT_SPEC_PATH.read_text(encoding="utf-8")
+        self.assertIn("背景音乐必须从 0.0 秒立即开始", spec)
+        self.assertIn("与动作同步的声音", spec)
+        boundaries = (
+            "0.0～0.7 秒",
+            "0.7～1.6 秒",
+            "1.6～2.5 秒",
+            "2.5～3.4 秒",
+            "3.4～3.8 秒",
+            "3.8～5.0 秒",
+            "5.0～6.1 秒",
+            "6.1～7.5 秒",
+            "7.5～8.4 秒",
+            "8.4～9.2 秒",
+            "9.2～10.0 秒",
+        )
+        for boundary in boundaries:
+            line = next(line for line in spec.splitlines() if line.startswith(f"- {boundary}"))
+            self.assertTrue(any(word in line for word in ("音乐", "音效", "声音")), boundary)
+
     def test_windows_dpapi_key_configuration_and_resolution(self) -> None:
         secret_path = self.root / "windows" / "api-key.dpapi"
         with mock.patch.object(gv.platform, "system", return_value="Windows"), mock.patch.object(
@@ -247,6 +270,80 @@ class GenerateVideoTests(unittest.TestCase):
             with self.assertRaisesRegex(gv.VideoGenerationError, "视频容器"):
                 gv.validate_video_file(invalid)
 
+    def _pcm(self, amplitudes: list[int], sample_rate: int = gv.AUDIO_SAMPLE_RATE) -> bytes:
+        samples = array("h")
+        for amplitude in amplitudes:
+            samples.extend([amplitude] * sample_rate)
+        return samples.tobytes()
+
+    def test_stable_audio_metrics_pass(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(self._pcm([3000] * 10))
+        self.assertEqual(duration, 10.0)
+        self.assertEqual(len(levels), 10)
+        self.assertEqual(gv._evaluate_audio_metrics(levels, duration, peak), [])
+
+    def test_audio_metrics_warn_for_quiet_front_and_late_jump(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(
+            self._pcm([100] * 6 + [6000] * 4)
+        )
+        warnings = " | ".join(gv._evaluate_audio_metrics(levels, duration, peak))
+        self.assertIn("整秒响度", warnings)
+        self.assertIn("相邻秒响度跳变", warnings)
+        self.assertIn("前6秒与后4秒", warnings)
+
+    def test_audio_metrics_warn_for_all_quiet_short_track(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(self._pcm([100] * 9))
+        warnings = " | ".join(gv._evaluate_audio_metrics(levels, duration, peak))
+        self.assertIn("短于 9.8 秒", warnings)
+        self.assertIn("整秒响度", warnings)
+
+    def test_audio_analysis_dependency_fallbacks(self) -> None:
+        video = self.root / "audio-fallback.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"soun" + b"\x00" * 2048)
+
+        with mock.patch.object(gv.shutil, "which", side_effect=lambda name: None), mock.patch.object(
+            gv, "_basic_audio_track_marker", return_value=True
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("present", "skipped"))
+
+        def only_ffprobe(name: str) -> str | None:
+            return "/test/ffprobe" if name == "ffprobe" else None
+
+        with mock.patch.object(gv.shutil, "which", side_effect=only_ffprobe), mock.patch.object(
+            gv, "_probe_audio_with_ffprobe", return_value=(True, 10.0, 0.0, 2)
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.duration, result.qa), ("present", 10.0, "skipped"))
+
+        with mock.patch.object(gv.shutil, "which", side_effect=only_ffprobe), mock.patch.object(
+            gv, "_probe_audio_with_ffprobe", return_value=(True, 9.0, 0.5, 2)
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual(result.qa, "warning")
+        self.assertIn("延迟到 0.500 秒", " | ".join(result.warnings))
+
+        with mock.patch.object(gv.shutil, "which", return_value="/test/ffmpeg"), mock.patch.object(
+            gv, "_decode_audio_with_ffmpeg", return_value=b""
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("absent", "warning"))
+
+        with mock.patch.object(gv.shutil, "which", return_value=None), mock.patch.object(
+            gv, "_basic_audio_track_marker", return_value=False
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("absent", "warning"))
+
+    def test_basic_audio_track_markers(self) -> None:
+        mp4 = self.root / "marker.mp4"
+        mp4.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"soun" + b"\x00" * 2048)
+        self.assertTrue(gv._basic_audio_track_marker(mp4))
+
+        no_audio = self.root / "marker-no-audio.mp4"
+        no_audio.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 2048)
+        self.assertFalse(gv._basic_audio_track_marker(no_audio))
+
     def test_submit_task_uses_fixed_payload_and_auth(self) -> None:
         task_id = gv.submit_task(
             api_key="test-key",
@@ -334,9 +431,15 @@ class GenerateVideoTests(unittest.TestCase):
     def test_download_validates_video_and_avoids_overwrite(self) -> None:
         output_dir = self.root / "downloads"
         output_dir.mkdir(exist_ok=True)
+        audio_warning = gv.AudioQAResult(
+            track="absent",
+            duration=0.0,
+            qa="warning",
+            warnings=("成片没有音轨",),
+        )
         with mock.patch.object(gv.dt, "datetime", FixedDateTime), mock.patch.object(
             gv.shutil, "which", return_value=None
-        ):
+        ), mock.patch.object(gv, "analyze_audio", return_value=audio_warning) as audio_qa:
             first = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
             second = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
         self.assertTrue(first.is_file())
@@ -344,6 +447,7 @@ class GenerateVideoTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(first.name, "商品视频_20260716_203045.mp4")
         self.assertEqual(second.name, "商品视频_20260716_203045_2.mp4")
+        self.assertEqual(audio_qa.call_count, 2)
 
     def test_resume_only_polls_and_downloads(self) -> None:
         output_dir = self.root / "resume"

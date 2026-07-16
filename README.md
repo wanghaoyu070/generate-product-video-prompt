@@ -1,15 +1,17 @@
 # generate-product-video-prompt
 
-一个支持 macOS 和 Windows 的 Codex 商品视频 Skill：根据一张或多张同款商品参考图生成固定 10 秒中文电商视频提示词，经人工确认后调用视频 API，并将成片下载到用户桌面。
+一个支持 macOS 和 Windows 的 Codex 商品视频 Skill：根据一张或多张同款商品参考图生成固定 10 秒中文电商音视频提示词，默认包含从 0 秒开始的连续背景音乐与同步自然音效；经人工确认后调用视频 API，检查成片音轨并下载到用户桌面。
 
 ## 功能
 
 - 支持服装、鞋履、箱包、饰品、数码产品和家居用品。
 - 根据多张同款商品图片联合还原外观与使用状态。
 - 生成严格覆盖 `0.0～10.0` 秒的 9:16 电商视频提示词。
+- 默认从 `0.0` 秒开始全程播放无人声轻节奏背景音乐，并为每个镜头配置同步自然音效。
 - 只有用户精确回复 `确认生成视频` 才会调用收费接口。
 - 使用 Cloudflare Quick Tunnel 临时提供本地参考图，任务结束后立即关闭。
 - 轮询异步任务、下载并校验视频，最后保存到桌面。
+- 检查音轨是否存在、时长是否完整及前后响度是否突变；异常时保留成片并告警，不自动重新扣费生成。
 - 首次使用自动下载和缓存 Cloudflare 官方 `cloudflared`，无需 Homebrew、Chocolatey 或 FFmpeg。
 - 支持使用已有任务 ID 恢复查询，不重复创建收费任务。
 
@@ -59,7 +61,7 @@ py -3 "$HOME\.codex\skills\.system\skill-installer\scripts\install-skill-from-gi
 用户安装 Skill 后，唯一需要手动配置的内容是自己的 API Key。不需要另外安装 `cloudflared`、FFmpeg、Homebrew 或 Chocolatey。
 
 - Skill 优先使用系统已有的 `cloudflared`；没有时，首次无费用预检会从 [Cloudflare 官方 GitHub Release](https://github.com/cloudflare/cloudflared/releases)自动下载对应 macOS/Windows 和 CPU 架构的版本，验证后缓存在用户目录。
-- `ffprobe` 是可选的：如果系统已安装就用它检查时长；否则使用 Skill 内置的视频容器校验。
+- `ffmpeg`/`ffprobe` 是可选的：已安装 `ffmpeg` 时执行完整逐秒音频响度 QA；只有 `ffprobe` 时检查音轨元数据；两者都没有时使用 Skill 内置的容器与音轨标记检查。
 - Codex 运行环境中的 Python 和 macOS/Windows 自带的 `curl` 由执行脚本自动使用，无需单独配置。
 
 ## 配置 API 密钥
@@ -95,7 +97,7 @@ $env:WUYINKEJI_API_KEY = "your-api-key"
 ## 使用
 
 1. 在 Codex 中上传 1～7 张同一商品的参考图片。
-2. 调用 `$generate-product-video-prompt` 生成 10 秒视频提示词。
+2. 调用 `$generate-product-video-prompt` 生成 10 秒音视频提示词；默认为“全程背景音乐＋同步自然音效＋无旁白”。
 3. 检查提示词；如需修改，先提出修改要求。
 4. 只有确认最新版提示词后，精确回复：
 
@@ -103,7 +105,7 @@ $env:WUYINKEJI_API_KEY = "your-api-key"
 确认生成视频
 ```
 
-5. Skill 会提交图片和提示词、等待异步任务，并将有效视频保存到桌面。Windows 会通过 Known Folder API 识别 OneDrive 或被重定向的桌面位置。
+5. Skill 会提交图片和提示词、等待异步任务，将有效视频保存到桌面并输出音频 QA 结果。如果音轨过短、过静或前后音量突变，成片仍会保留，但 Skill 会明确提示。Windows 会通过 Known Folder API 识别 OneDrive 或被重定向的桌面位置。
 
 首次预检可能因自动下载 `cloudflared` 多等待几十秒；之后会直接使用缓存。
 

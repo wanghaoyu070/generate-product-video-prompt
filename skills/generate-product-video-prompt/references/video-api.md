@@ -43,4 +43,13 @@
 
 成功响应优先从 `video_url`、`video`、`url`、`urls`、`output`、`result` 字段递归提取 HTTP(S) 视频地址，并排除明显图片地址。macOS 使用用户桌面，Windows 通过 Known Folder API 获取桌面位置（包括 OneDrive 或重定向桌面）。下载到桌面 `.part` 临时文件；若系统已有 `ffprobe`，验证可解码且时长大于 0，否则用内置的 MP4/MOV/WebM/MKV/AVI 容器特征校验。校验后再原子重命名为 `商品视频_YYYYMMDD_HHMMSS.<扩展名>`。
 
+## 音频质量检查
+
+音频检查永远不阻止成片交付，不修改原音轨，不自动重新创建任务。脚本输出 `AUDIO_TRACK`、`AUDIO_DURATION`、`AUDIO_QA` 和 `AUDIO_WARNING`。
+
+- 系统已有 `ffmpeg` 时，将第一条音轨解码为 16 kHz 单声道 PCM，计算每一整秒的 RMS 和整体峰值。
+- 任一条件触发 `AUDIO_QA=warning`：无音轨；音轨短于 9.8 秒；任一整秒低于 -40 dBFS；相邻秒响度差超过 12 dB；前 6 秒与后 4 秒平均响度差超过 8 dB；峰值高于 -0.1 dBFS。
+- 只有 `ffprobe` 时，检查音轨起点、时长和声道数，并输出 `AUDIO_QA=skipped` 说明未执行逐秒响度检测。
+- 两者都没有时，只检查 MP4/MOV、WebM/MKV 或 AVI 容器中的音轨标记；识别到音轨时输出 `AUDIO_QA=skipped`，没有音轨标记时输出 `AUDIO_QA=warning`。
+
 超时或中断时保留并报告任务 ID。恢复只允许查询与下载，不得调用创建接口。

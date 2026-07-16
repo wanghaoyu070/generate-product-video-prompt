@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
+
+
+SCRIPT_PATH = Path(__file__).with_name("generate_video.py")
+SPEC = importlib.util.spec_from_file_location("generate_video", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+gv = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gv)
+
+
+class MockHandler(gv.http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+    @property
+    def state(self) -> dict:
+        return self.server.state  # type: ignore[attr-defined]
+
+    def send_json(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        if urlparse(self.path).path != "/submit":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.state["submit_count"] += 1
+        self.state["submit_payload"] = payload
+        self.state["submit_authorization"] = self.headers.get("Authorization")
+        self.state["submit_query"] = parse_qs(urlparse(self.path).query)
+        self.send_json(self.state["submit_response"])
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/detail":
+            self.state["detail_count"] += 1
+            responses = self.state["detail_responses"]
+            index = min(self.state["detail_count"] - 1, len(responses) - 1)
+            self.send_json(responses[index])
+            return
+        if parsed.path == "/video.mp4":
+            body = self.state["video_bytes"]
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+
+class FixedDateTime(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 7, 16, 20, 30, 45, tzinfo=tz)
+
+
+class GenerateVideoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temp = tempfile.TemporaryDirectory(prefix="generate-video-tests-")
+        cls.root = Path(cls.temp.name)
+        cls.fixture_video = cls.root / "fixture.mp4"
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.25",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                str(cls.fixture_video),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
+
+        cls.state = {
+            "submit_count": 0,
+            "submit_payload": None,
+            "submit_authorization": None,
+            "submit_query": {},
+            "submit_response": {"code": 200, "msg": "成功", "data": {"id": "video_test"}},
+            "detail_count": 0,
+            "detail_responses": [],
+            "video_bytes": cls.fixture_video.read_bytes(),
+        }
+        cls.server = gv.http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+        cls.server.state = cls.state
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls.temp.cleanup()
+
+    def setUp(self) -> None:
+        self.state.update(
+            {
+                "submit_count": 0,
+                "submit_payload": None,
+                "submit_authorization": None,
+                "submit_query": {},
+                "submit_response": {"code": 200, "msg": "成功", "data": {"id": "video_test"}},
+                "detail_count": 0,
+                "detail_responses": [
+                    {"code": 200, "msg": "成功", "data": {"status": 2, "video_url": f"{self.base_url}/video.mp4"}}
+                ],
+            }
+        )
+
+    def test_validate_images_and_limit(self) -> None:
+        image = self.root / "image.jpg"
+        image.write_bytes(b"image")
+        self.assertEqual(gv.validate_images([str(image), str(image)]), [image.resolve()])
+        with self.assertRaisesRegex(gv.VideoGenerationError, "1～7"):
+            gv.validate_images([])
+        with self.assertRaisesRegex(gv.VideoGenerationError, "1～7"):
+            gv.validate_images([str(image)] * 8)
+
+    def test_read_prompt_requires_utf8_content_and_prefix(self) -> None:
+        prompt = self.root / "prompt.txt"
+        prompt.write_text(gv.PROMPT_PREFIX + "测试", encoding="utf-8")
+        self.assertEqual(gv.read_prompt(str(prompt)), gv.PROMPT_PREFIX + "测试")
+        prompt.write_text("错误开头", encoding="utf-8")
+        with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
+            gv.read_prompt(str(prompt))
+
+    def test_submit_task_uses_fixed_payload_and_auth(self) -> None:
+        task_id = gv.submit_task(
+            api_key="test-key",
+            prompt=gv.PROMPT_PREFIX + "测试",
+            image_urls=["https://example.test/1.jpg", "https://example.test/2.jpg"],
+            submit_url=f"{self.base_url}/submit",
+        )
+        self.assertEqual(task_id, "video_test")
+        self.assertEqual(self.state["submit_count"], 1)
+        self.assertEqual(self.state["submit_authorization"], "test-key")
+        self.assertEqual(self.state["submit_query"], {"key": ["test-key"]})
+        self.assertEqual(
+            self.state["submit_payload"],
+            {
+                "prompt": gv.PROMPT_PREFIX + "测试",
+                "size": "1080x1920",
+                "images": "https://example.test/1.jpg,https://example.test/2.jpg",
+                "duration": "10",
+            },
+        )
+
+    def test_submit_business_error_is_not_retried(self) -> None:
+        self.state["submit_response"] = {"code": 403, "msg": "请求密钥KEY不正确！", "data": None}
+        with self.assertRaisesRegex(gv.VideoGenerationError, "403"):
+            gv.submit_task(
+                api_key="bad-key",
+                prompt=gv.PROMPT_PREFIX,
+                image_urls=["https://example.test/1.jpg"],
+                submit_url=f"{self.base_url}/submit",
+            )
+        self.assertEqual(self.state["submit_count"], 1)
+
+    def test_poll_walks_initializing_running_and_success(self) -> None:
+        self.state["detail_responses"] = [
+            {"code": 200, "msg": "成功", "data": {"status": 0}},
+            {"code": 200, "msg": "成功", "data": {"status": 1}},
+            {"code": 200, "msg": "成功", "data": {"status": 2, "video_url": f"{self.base_url}/video.mp4"}},
+        ]
+        result = gv.poll_task(
+            api_key="test-key",
+            task_id="video_test",
+            detail_url=f"{self.base_url}/detail",
+            poll_interval=0.01,
+            timeout=2,
+        )
+        self.assertEqual(result["data"]["status"], 2)
+        self.assertEqual(self.state["detail_count"], 3)
+
+    def test_poll_reports_failed_task(self) -> None:
+        self.state["detail_responses"] = [
+            {"code": 200, "msg": "成功", "data": {"status": 3, "message": "model failed"}}
+        ]
+        with self.assertRaisesRegex(gv.VideoGenerationError, "model failed"):
+            gv.poll_task(
+                api_key="test-key",
+                task_id="video_test",
+                detail_url=f"{self.base_url}/detail",
+                poll_interval=0.01,
+                timeout=1,
+            )
+
+    def test_poll_timeout_preserves_task_id(self) -> None:
+        self.state["detail_responses"] = [{"code": 200, "msg": "成功", "data": {"status": 1}}]
+        with self.assertRaisesRegex(gv.VideoGenerationError, "video_test"):
+            gv.poll_task(
+                api_key="test-key",
+                task_id="video_test",
+                detail_url=f"{self.base_url}/detail",
+                poll_interval=0.01,
+                timeout=0.03,
+            )
+
+    def test_extract_video_url_prefers_video_and_rejects_image(self) -> None:
+        response = {
+            "data": {
+                "status": 2,
+                "image_url": "https://example.test/preview.jpg",
+                "result": {"video_url": "https://example.test/result.mp4?token=x"},
+            }
+        }
+        self.assertEqual(gv.extract_video_url(response), "https://example.test/result.mp4?token=x")
+        with self.assertRaisesRegex(gv.VideoGenerationError, "没有找到"):
+            gv.extract_video_url({"data": {"status": 2, "url": "https://example.test/preview.png"}})
+
+    def test_download_validates_video_and_avoids_overwrite(self) -> None:
+        output_dir = self.root / "downloads"
+        output_dir.mkdir(exist_ok=True)
+        with mock.patch.object(gv.dt, "datetime", FixedDateTime):
+            first = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
+            second = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.name, "商品视频_20260716_203045.mp4")
+        self.assertEqual(second.name, "商品视频_20260716_203045_2.mp4")
+
+    def test_resume_only_polls_and_downloads(self) -> None:
+        output_dir = self.root / "resume"
+        output_dir.mkdir(exist_ok=True)
+        args = argparse.Namespace(
+            task_id="video_resume",
+            output_dir=str(output_dir),
+            detail_url=f"{self.base_url}/detail",
+            poll_interval=0.01,
+            timeout=1,
+        )
+        with mock.patch.dict(os.environ, {"WUYINKEJI_API_KEY": "test-key"}), mock.patch.object(
+            gv, "require_commands"
+        ), mock.patch.object(gv.dt, "datetime", FixedDateTime):
+            result = gv.resume(args)
+        self.assertTrue(result.is_file())
+        self.assertEqual(self.state["submit_count"], 0)
+
+    def test_wrong_confirmation_stops_before_preflight(self) -> None:
+        args = argparse.Namespace(confirmation="开始吧", prompt_file="missing", images=[], output_dir="missing")
+        with self.assertRaisesRegex(gv.VideoGenerationError, gv.CONFIRMATION_PHRASE):
+            gv.execute(args)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

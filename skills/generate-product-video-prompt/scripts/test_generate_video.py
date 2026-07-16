@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -81,29 +80,12 @@ class GenerateVideoTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.temp = tempfile.TemporaryDirectory(prefix="generate-video-tests-")
         cls.root = Path(cls.temp.name)
-        cls.fixture_video = cls.root / "fixture.mp4"
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=64x64:d=0.25",
-                "-an",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-y",
-                str(cls.fixture_video),
-            ],
-            capture_output=True,
-            check=False,
+        fixture_video = (
+            b"\x00\x00\x00\x18ftypisom"
+            + (b"\x00" * 1024)
+            + b"mdat"
+            + (b"\x00" * 1024)
         )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
 
         cls.state = {
             "submit_count": 0,
@@ -113,7 +95,7 @@ class GenerateVideoTests(unittest.TestCase):
             "submit_response": {"code": 200, "msg": "成功", "data": {"id": "video_test"}},
             "detail_count": 0,
             "detail_responses": [],
-            "video_bytes": cls.fixture_video.read_bytes(),
+            "video_bytes": fixture_video,
         }
         cls.server = gv.http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
         cls.server.state = cls.state
@@ -159,6 +141,111 @@ class GenerateVideoTests(unittest.TestCase):
         prompt.write_text("错误开头", encoding="utf-8")
         with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
             gv.read_prompt(str(prompt))
+
+    def test_windows_dpapi_key_configuration_and_resolution(self) -> None:
+        secret_path = self.root / "windows" / "api-key.dpapi"
+        with mock.patch.object(gv.platform, "system", return_value="Windows"), mock.patch.object(
+            gv, "_windows_secret_path", return_value=secret_path
+        ), mock.patch.object(gv, "_windows_dpapi_protect", return_value=b"encrypted"):
+            source = gv.configure_api_key("windows-test-key")
+        self.assertEqual(source, "windows-dpapi")
+        self.assertEqual(secret_path.read_bytes(), b"encrypted")
+
+        with mock.patch.dict(os.environ, {"WUYINKEJI_API_KEY": ""}), mock.patch.object(
+            gv.platform, "system", return_value="Windows"
+        ), mock.patch.object(gv, "_windows_secret_path", return_value=secret_path), mock.patch.object(
+            gv, "_windows_dpapi_unprotect", return_value=b"windows-test-key"
+        ):
+            key, key_source = gv.resolve_api_key()
+        self.assertEqual(key, "windows-test-key")
+        self.assertEqual(key_source, "windows-dpapi")
+
+    @unittest.skipUnless(gv.platform.system() == "Windows", "Windows-only DPAPI test")
+    def test_real_windows_dpapi_round_trip(self) -> None:
+        secret_path = self.root / "real-windows-dpapi" / "api-key.dpapi"
+        with mock.patch.object(gv, "_windows_secret_path", return_value=secret_path):
+            gv.configure_api_key("windows-ci-key")
+            with mock.patch.dict(os.environ, {"WUYINKEJI_API_KEY": ""}):
+                key, key_source = gv.resolve_api_key()
+        self.assertEqual(key, "windows-ci-key")
+        self.assertEqual(key_source, "windows-dpapi")
+        self.assertNotIn(b"windows-ci-key", secret_path.read_bytes())
+
+    def test_windows_desktop_known_folder_and_fallback(self) -> None:
+        known_desktop = self.root / "KnownDesktop"
+        with mock.patch.object(gv.platform, "system", return_value="Windows"), mock.patch.object(
+            gv, "_windows_desktop_dir", return_value=known_desktop
+        ):
+            self.assertEqual(gv.default_output_dir(), known_desktop)
+
+        fallback_profile = self.root / "WindowsProfile"
+        with mock.patch.object(gv.platform, "system", return_value="Windows"), mock.patch.object(
+            gv, "_windows_desktop_dir", side_effect=OSError("missing")
+        ), mock.patch.dict(os.environ, {"USERPROFILE": str(fallback_profile)}):
+            self.assertEqual(gv.default_output_dir(), fallback_profile / "Desktop")
+
+    @unittest.skipUnless(gv.platform.system() == "Windows", "Windows-only known-folder test")
+    def test_real_windows_desktop_known_folder(self) -> None:
+        desktop = gv._windows_desktop_dir()
+        self.assertTrue(desktop.is_absolute())
+
+    def test_cloudflared_process_controls_are_cross_platform(self) -> None:
+        self.assertEqual(gv._cloudflared_popen_kwargs("Darwin"), {"start_new_session": True})
+        self.assertIn("creationflags", gv._cloudflared_popen_kwargs("Windows"))
+
+        process = mock.Mock()
+        process.poll.return_value = None
+        gv._stop_cloudflared(process, "Windows")
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+
+    def test_cloudflared_asset_mapping(self) -> None:
+        self.assertEqual(
+            gv._cloudflared_asset_name("Darwin", "arm64"),
+            "cloudflared-darwin-arm64.tgz",
+        )
+        self.assertEqual(
+            gv._cloudflared_asset_name("Windows", "AMD64"),
+            "cloudflared-windows-amd64.exe",
+        )
+        self.assertEqual(
+            gv._cloudflared_asset_name("Windows", "ARM64"),
+            "cloudflared-windows-amd64.exe",
+        )
+        with self.assertRaisesRegex(gv.VideoGenerationError, "处理器架构"):
+            gv._cloudflared_asset_name("Windows", "mips")
+
+    def test_cloudflared_uses_cache_or_bootstraps_once(self) -> None:
+        cached = self.root / "dependencies" / "cloudflared"
+        with mock.patch.object(gv.shutil, "which", return_value=None), mock.patch.object(
+            gv, "_cached_cloudflared_path", return_value=cached
+        ), mock.patch.object(gv, "_cloudflared_works", return_value=True), mock.patch.object(
+            gv, "_download_cloudflared"
+        ) as download:
+            path, source = gv.ensure_cloudflared()
+        self.assertEqual((path, source), (cached, "cache"))
+        download.assert_not_called()
+
+        with mock.patch.object(gv.shutil, "which", return_value=None), mock.patch.object(
+            gv, "_cached_cloudflared_path", return_value=cached
+        ), mock.patch.object(gv, "_cloudflared_works", side_effect=[False, True]), mock.patch.object(
+            gv, "_download_cloudflared"
+        ) as download:
+            path, source = gv.ensure_cloudflared()
+        self.assertEqual((path, source), (cached, "downloaded"))
+        download.assert_called_once_with(cached)
+
+    def test_builtin_video_signature_validation(self) -> None:
+        video = self.root / "signature.mp4"
+        video.write_bytes(self.state["video_bytes"])
+        with mock.patch.object(gv.shutil, "which", return_value=None):
+            self.assertIsNone(gv.validate_video_file(video))
+
+        invalid = self.root / "invalid.mp4"
+        invalid.write_bytes(b"<html>not a video</html>" * 100)
+        with mock.patch.object(gv.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(gv.VideoGenerationError, "视频容器"):
+                gv.validate_video_file(invalid)
 
     def test_submit_task_uses_fixed_payload_and_auth(self) -> None:
         task_id = gv.submit_task(
@@ -247,7 +334,9 @@ class GenerateVideoTests(unittest.TestCase):
     def test_download_validates_video_and_avoids_overwrite(self) -> None:
         output_dir = self.root / "downloads"
         output_dir.mkdir(exist_ok=True)
-        with mock.patch.object(gv.dt, "datetime", FixedDateTime):
+        with mock.patch.object(gv.dt, "datetime", FixedDateTime), mock.patch.object(
+            gv.shutil, "which", return_value=None
+        ):
             first = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
             second = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
         self.assertTrue(first.is_file())
@@ -268,7 +357,9 @@ class GenerateVideoTests(unittest.TestCase):
         )
         with mock.patch.dict(os.environ, {"WUYINKEJI_API_KEY": "test-key"}), mock.patch.object(
             gv, "require_commands"
-        ), mock.patch.object(gv.dt, "datetime", FixedDateTime):
+        ), mock.patch.object(gv.dt, "datetime", FixedDateTime), mock.patch.object(
+            gv.shutil, "which", return_value=None
+        ):
             result = gv.resume(args)
         self.assertTrue(result.is_file())
         self.assertEqual(self.state["submit_count"], 0)

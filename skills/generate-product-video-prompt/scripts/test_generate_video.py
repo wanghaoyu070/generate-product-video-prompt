@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import datetime as dt
 import importlib.util
 import json
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 
 SCRIPT_PATH = Path(__file__).with_name("generate_video.py")
+PROMPT_SPEC_PATH = SCRIPT_PATH.parent.parent / "references" / "video-prompt-spec.md"
 SPEC = importlib.util.spec_from_file_location("generate_video", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 gv = importlib.util.module_from_spec(SPEC)
@@ -142,6 +144,57 @@ class GenerateVideoTests(unittest.TestCase):
         with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
             gv.read_prompt(str(prompt))
 
+        prompt.write_text(
+            gv.PROMPT_PREFIX + "商品镜头" * gv.MAX_PROMPT_CHARS,
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gv.VideoGenerationError, "超过执行安全上限"):
+            gv.read_prompt(str(prompt))
+
+    def test_prompt_spec_requires_dynamic_agentic_storyboard(self) -> None:
+        spec = PROMPT_SPEC_PATH.read_text(encoding="utf-8")
+        self.assertIn("背景音乐必须从 0.0 秒立即开始", spec)
+        self.assertIn("规划 4～5 个镜头", spec)
+        self.assertIn("每个镜头至少 1.2 秒", spec)
+        self.assertIn("静态开始画面", spec)
+        self.assertIn("静态结束画面", spec)
+        self.assertNotIn("0.0～0.7 秒", spec)
+
+    def test_plan_lock_verification_reports_plan_id(self) -> None:
+        completed = gv.subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="PLAN_LOCK=valid\nPLAN_ID=plan-test-123\n",
+            stderr="",
+        )
+        with mock.patch.object(gv.subprocess, "run", return_value=completed) as run:
+            plan_id = gv.verify_plan_lock_file(
+                "plan.lock.json",
+                "prompt.txt",
+                ["image.jpg"],
+            )
+        self.assertEqual(plan_id, "plan-test-123")
+        command = run.call_args.args[0]
+        self.assertIn("plan_video.py", command[1])
+        self.assertIn("verify", command)
+
+    def test_plan_lock_failure_stops_before_preflight(self) -> None:
+        prompt = self.root / "locked-prompt.txt"
+        prompt.write_text(gv.PROMPT_PREFIX + "测试", encoding="utf-8")
+        args = argparse.Namespace(
+            confirmation=gv.CONFIRMATION_PHRASE,
+            prompt_file=str(prompt),
+            plan_lock="missing.lock.json",
+            images=[str(self.root / "image.jpg")],
+            output_dir=str(self.root),
+        )
+        with mock.patch.object(
+            gv, "verify_plan_lock_file", side_effect=gv.VideoGenerationError("旧确认已失效")
+        ), mock.patch.object(gv, "run_preflight") as preflight:
+            with self.assertRaisesRegex(gv.VideoGenerationError, "旧确认已失效"):
+                gv.execute(args)
+        preflight.assert_not_called()
+
     def test_windows_dpapi_key_configuration_and_resolution(self) -> None:
         secret_path = self.root / "windows" / "api-key.dpapi"
         with mock.patch.object(gv.platform, "system", return_value="Windows"), mock.patch.object(
@@ -159,6 +212,93 @@ class GenerateVideoTests(unittest.TestCase):
             key, key_source = gv.resolve_api_key()
         self.assertEqual(key, "windows-test-key")
         self.assertEqual(key_source, "windows-dpapi")
+
+    def test_cos_settings_are_optional_but_must_be_complete(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(gv.resolve_cos_settings())
+
+        with mock.patch.dict(
+            os.environ,
+            {"TENCENT_COS_REGION": "ap-test"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(gv.VideoGenerationError, "配置不完整"):
+                gv.resolve_cos_settings()
+
+        configured = {
+            "TENCENT_COS_REGION": "ap-test",
+            "TENCENT_COS_SECRET_ID": "test-id",
+            "TENCENT_COS_SECRET_KEY": "test-secret",
+            "TENCENT_COS_BUCKET": "test-bucket-123",
+        }
+        with mock.patch.dict(os.environ, configured, clear=True):
+            settings = gv.resolve_cos_settings()
+        self.assertEqual(settings.region, "ap-test")
+        self.assertEqual(settings.bucket, "test-bucket-123")
+
+    def test_cos_signed_url_uses_short_lived_sha1_authorization(self) -> None:
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        url = gv._cos_signed_url(
+            settings,
+            "generate-product-video-prompt/run/image_01.png",
+            "GET",
+            expires=7200,
+            now=1_700_000_000,
+        )
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "bucket-123.cos.ap-test.myqcloud.com")
+        self.assertEqual(query["q-ak"], ["test-id"])
+        self.assertEqual(query["q-sign-time"], ["1699999940;1700007200"])
+        self.assertEqual(query["q-header-list"], ["host"])
+        self.assertEqual(len(query["q-signature"][0]), 40)
+        self.assertNotIn("test-secret", url)
+
+    def test_cos_upload_uses_presigned_urls_and_cleans_objects(self) -> None:
+        image = self.root / "cos-image.png"
+        image.write_bytes(b"png-test")
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        completed = gv.subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+        def signed_url(_settings, _key, method, **_kwargs):
+            return f"https://cos.example.test/{method.lower()}?token=test"
+
+        with mock.patch.object(gv, "_cos_signed_url", side_effect=signed_url), mock.patch.object(
+            gv, "_cos_curl", return_value=completed
+        ) as cos_curl, mock.patch.object(gv, "_verify_public_url") as verify:
+            with gv.temporary_cos_images([image], settings) as urls:
+                self.assertEqual(
+                    urls,
+                    ["https://cos.example.test/get?token=test"],
+                )
+
+        self.assertEqual(cos_curl.call_count, 2)
+        self.assertEqual(cos_curl.call_args_list[0].args[:2], ("PUT", "https://cos.example.test/put?token=test"))
+        self.assertEqual(cos_curl.call_args_list[0].kwargs["source"], image)
+        self.assertEqual(cos_curl.call_args_list[0].kwargs["content_type"], "image/png")
+        self.assertEqual(cos_curl.call_args_list[1].args[:2], ("DELETE", "https://cos.example.test/delete?token=test"))
+        verify.assert_called_once_with(urls[0])
+
+    def test_preflight_prefers_cos_without_cloudflared(self) -> None:
+        image = self.root / "cos-preflight.jpg"
+        image.write_bytes(b"image")
+        output = self.root / "cos-output"
+        output.mkdir(exist_ok=True)
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        with mock.patch.object(gv, "require_commands"), mock.patch.object(
+            gv, "resolve_api_key", return_value=("video-key", "test")
+        ), mock.patch.object(gv, "resolve_cos_settings", return_value=settings), mock.patch.object(
+            gv, "ensure_cloudflared"
+        ) as cloudflared:
+            images, output_dir, api_key, backend = gv.run_preflight(
+                [str(image)], str(output), announce=False
+            )
+        self.assertEqual(images, [image.resolve()])
+        self.assertEqual(output_dir, output.resolve())
+        self.assertEqual(api_key, "video-key")
+        self.assertEqual(backend.name, "tencent-cos")
+        cloudflared.assert_not_called()
 
     @unittest.skipUnless(gv.platform.system() == "Windows", "Windows-only DPAPI test")
     def test_real_windows_dpapi_round_trip(self) -> None:
@@ -247,6 +387,80 @@ class GenerateVideoTests(unittest.TestCase):
             with self.assertRaisesRegex(gv.VideoGenerationError, "视频容器"):
                 gv.validate_video_file(invalid)
 
+    def _pcm(self, amplitudes: list[int], sample_rate: int = gv.AUDIO_SAMPLE_RATE) -> bytes:
+        samples = array("h")
+        for amplitude in amplitudes:
+            samples.extend([amplitude] * sample_rate)
+        return samples.tobytes()
+
+    def test_stable_audio_metrics_pass(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(self._pcm([3000] * 10))
+        self.assertEqual(duration, 10.0)
+        self.assertEqual(len(levels), 10)
+        self.assertEqual(gv._evaluate_audio_metrics(levels, duration, peak), [])
+
+    def test_audio_metrics_warn_for_quiet_front_and_late_jump(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(
+            self._pcm([100] * 6 + [6000] * 4)
+        )
+        warnings = " | ".join(gv._evaluate_audio_metrics(levels, duration, peak))
+        self.assertIn("整秒响度", warnings)
+        self.assertIn("相邻秒响度跳变", warnings)
+        self.assertIn("前6秒与后4秒", warnings)
+
+    def test_audio_metrics_warn_for_all_quiet_short_track(self) -> None:
+        levels, duration, peak = gv._pcm_audio_metrics(self._pcm([100] * 9))
+        warnings = " | ".join(gv._evaluate_audio_metrics(levels, duration, peak))
+        self.assertIn("短于 9.8 秒", warnings)
+        self.assertIn("整秒响度", warnings)
+
+    def test_audio_analysis_dependency_fallbacks(self) -> None:
+        video = self.root / "audio-fallback.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"soun" + b"\x00" * 2048)
+
+        with mock.patch.object(gv.shutil, "which", side_effect=lambda name: None), mock.patch.object(
+            gv, "_basic_audio_track_marker", return_value=True
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("present", "skipped"))
+
+        def only_ffprobe(name: str) -> str | None:
+            return "/test/ffprobe" if name == "ffprobe" else None
+
+        with mock.patch.object(gv.shutil, "which", side_effect=only_ffprobe), mock.patch.object(
+            gv, "_probe_audio_with_ffprobe", return_value=(True, 10.0, 0.0, 2)
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.duration, result.qa), ("present", 10.0, "skipped"))
+
+        with mock.patch.object(gv.shutil, "which", side_effect=only_ffprobe), mock.patch.object(
+            gv, "_probe_audio_with_ffprobe", return_value=(True, 9.0, 0.5, 2)
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual(result.qa, "warning")
+        self.assertIn("延迟到 0.500 秒", " | ".join(result.warnings))
+
+        with mock.patch.object(gv.shutil, "which", return_value="/test/ffmpeg"), mock.patch.object(
+            gv, "_decode_audio_with_ffmpeg", return_value=b""
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("absent", "warning"))
+
+        with mock.patch.object(gv.shutil, "which", return_value=None), mock.patch.object(
+            gv, "_basic_audio_track_marker", return_value=False
+        ):
+            result = gv.analyze_audio(video)
+        self.assertEqual((result.track, result.qa), ("absent", "warning"))
+
+    def test_basic_audio_track_markers(self) -> None:
+        mp4 = self.root / "marker.mp4"
+        mp4.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"soun" + b"\x00" * 2048)
+        self.assertTrue(gv._basic_audio_track_marker(mp4))
+
+        no_audio = self.root / "marker-no-audio.mp4"
+        no_audio.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 2048)
+        self.assertFalse(gv._basic_audio_track_marker(no_audio))
+
     def test_submit_task_uses_fixed_payload_and_auth(self) -> None:
         task_id = gv.submit_task(
             api_key="test-key",
@@ -297,16 +511,29 @@ class GenerateVideoTests(unittest.TestCase):
 
     def test_poll_reports_failed_task(self) -> None:
         self.state["detail_responses"] = [
-            {"code": 200, "msg": "成功", "data": {"status": 3, "message": "model failed"}}
+            {
+                "code": 200,
+                "msg": "成功",
+                "data": {
+                    "status": 3,
+                    "message": "model failed",
+                    "created_at": "2026-07-17 09:18:47",
+                    "updated_at": "2026-07-17 09:20:55",
+                },
+            }
         ]
-        with self.assertRaisesRegex(gv.VideoGenerationError, "model failed"):
-            gv.poll_task(
-                api_key="test-key",
-                task_id="video_test",
-                detail_url=f"{self.base_url}/detail",
-                poll_interval=0.01,
-                timeout=1,
-            )
+        with mock.patch.object(gv, "emit") as emit:
+            with self.assertRaisesRegex(gv.VideoGenerationError, "model failed"):
+                gv.poll_task(
+                    api_key="test-key",
+                    task_id="video_test",
+                    detail_url=f"{self.base_url}/detail",
+                    poll_interval=0.01,
+                    timeout=1,
+                )
+        emit.assert_any_call("FAILURE_STAGE", "provider-generation")
+        emit.assert_any_call("PROVIDER_CREATED_AT", "2026-07-17 09:18:47")
+        emit.assert_any_call("PROVIDER_UPDATED_AT", "2026-07-17 09:20:55")
 
     def test_poll_timeout_preserves_task_id(self) -> None:
         self.state["detail_responses"] = [{"code": 200, "msg": "成功", "data": {"status": 1}}]
@@ -334,9 +561,15 @@ class GenerateVideoTests(unittest.TestCase):
     def test_download_validates_video_and_avoids_overwrite(self) -> None:
         output_dir = self.root / "downloads"
         output_dir.mkdir(exist_ok=True)
+        audio_warning = gv.AudioQAResult(
+            track="absent",
+            duration=0.0,
+            qa="warning",
+            warnings=("成片没有音轨",),
+        )
         with mock.patch.object(gv.dt, "datetime", FixedDateTime), mock.patch.object(
             gv.shutil, "which", return_value=None
-        ):
+        ), mock.patch.object(gv, "analyze_audio", return_value=audio_warning) as audio_qa:
             first = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
             second = gv.download_video(f"{self.base_url}/video.mp4", output_dir)
         self.assertTrue(first.is_file())
@@ -344,6 +577,7 @@ class GenerateVideoTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(first.name, "商品视频_20260716_203045.mp4")
         self.assertEqual(second.name, "商品视频_20260716_203045_2.mp4")
+        self.assertEqual(audio_qa.call_count, 2)
 
     def test_resume_only_polls_and_downloads(self) -> None:
         output_dir = self.root / "resume"
@@ -365,7 +599,13 @@ class GenerateVideoTests(unittest.TestCase):
         self.assertEqual(self.state["submit_count"], 0)
 
     def test_wrong_confirmation_stops_before_preflight(self) -> None:
-        args = argparse.Namespace(confirmation="开始吧", prompt_file="missing", images=[], output_dir="missing")
+        args = argparse.Namespace(
+            confirmation="开始吧",
+            prompt_file="missing",
+            plan_lock="missing",
+            images=[],
+            output_dir="missing",
+        )
         with self.assertRaisesRegex(gv.VideoGenerationError, gv.CONFIRMATION_PHRASE):
             gv.execute(args)
 

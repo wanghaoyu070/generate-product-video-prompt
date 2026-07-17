@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import contextlib
 import datetime as dt
 import functools
 import getpass
+import hashlib
+import hmac
 import http.server
 import json
+import math
+import mimetypes
 import os
 from pathlib import Path
 import platform
@@ -23,7 +28,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, NamedTuple, Sequence
 from urllib.parse import quote, urlencode, urlparse
 import uuid
 
@@ -35,19 +40,55 @@ WINDOWS_SECRET_DIR = "generate-product-video-prompt"
 WINDOWS_SECRET_FILE = "api-key.dpapi"
 CONFIRMATION_PHRASE = "确认生成视频"
 PROMPT_PREFIX = "请严格基于本次上传的商品参考图片进行视频生成。"
+MAX_PROMPT_CHARS = 2400
 MAX_IMAGES = 7
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"}
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_TIMEOUT = 30 * 60
+AUDIO_SAMPLE_RATE = 16000
+AUDIO_MIN_DURATION = 9.8
+AUDIO_QUIET_DBFS = -40.0
+AUDIO_ADJACENT_JUMP_DB = 12.0
+AUDIO_FRONT_BACK_GAP_DB = 8.0
+AUDIO_CLIPPING_DBFS = -0.1
 CLOUDFLARED_RELEASE_BASE = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download"
 )
+COS_ENV_NAMES = (
+    "TENCENT_COS_REGION",
+    "TENCENT_COS_SECRET_ID",
+    "TENCENT_COS_SECRET_KEY",
+    "TENCENT_COS_BUCKET",
+)
+COS_URL_TTL = 2 * 60 * 60
+COS_KEY_PREFIX = "generate-product-video-prompt"
 
 
 class VideoGenerationError(RuntimeError):
     """Expected, user-facing workflow error."""
+
+
+class AudioQAResult(NamedTuple):
+    track: str
+    duration: float | None
+    qa: str
+    warnings: tuple[str, ...]
+    rms_levels: tuple[float, ...] = ()
+
+
+class CosSettings(NamedTuple):
+    region: str
+    secret_id: str
+    secret_key: str
+    bucket: str
+
+
+class UploadBackend(NamedTuple):
+    name: str
+    cloudflared: Path | None
+    cos: CosSettings | None
 
 
 def _configure_console_utf8() -> None:
@@ -509,7 +550,54 @@ def read_prompt(path_arg: str) -> str:
         raise VideoGenerationError("提示词不能为空。")
     if not prompt.startswith(PROMPT_PREFIX):
         raise VideoGenerationError(f"提示词必须以固定开头 {PROMPT_PREFIX!r} 开始。")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise VideoGenerationError(
+            f"提示词为 {len(prompt)} 个字符，超过执行安全上限 {MAX_PROMPT_CHARS}；"
+            "请用新版 plan_video.py 重新编译并确认。"
+        )
     return prompt
+
+
+def verify_plan_lock_file(lock_arg: str, prompt_arg: str, image_args: Sequence[str]) -> str:
+    plan_tool = Path(__file__).with_name("plan_video.py")
+    if not plan_tool.is_file():
+        raise VideoGenerationError(f"缺少计划校验脚本：{plan_tool}")
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(plan_tool),
+                "verify",
+                "--lock-file",
+                str(Path(lock_arg).expanduser().resolve()),
+                "--prompt-file",
+                str(Path(prompt_arg).expanduser().resolve()),
+                "--images",
+                *image_args,
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VideoGenerationError(f"无法验证商品视频计划锁：{exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "计划锁验证失败。"
+        if detail.startswith("ERROR="):
+            detail = detail.removeprefix("ERROR=")
+        raise VideoGenerationError(detail)
+    plan_id = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("PLAN_ID="):
+            plan_id = line.partition("=")[2].strip()
+    if not plan_id:
+        raise VideoGenerationError("计划锁验证成功但缺少 PLAN_ID。")
+    emit("PLAN_LOCK", "valid")
+    emit("PLAN_ID", plan_id)
+    return plan_id
 
 
 def append_query(url: str, params: dict[str, str]) -> str:
@@ -658,6 +746,14 @@ def poll_task(
         if status == 2:
             return response
         if status == 3:
+            emit("FAILURE_STAGE", "provider-generation")
+            for field, output_name in (
+                ("created_at", "PROVIDER_CREATED_AT"),
+                ("updated_at", "PROVIDER_UPDATED_AT"),
+            ):
+                value = data.get(field)
+                if value is not None and str(value).strip():
+                    emit(output_name, str(value).strip())
             message = str(data.get("message") or response.get("msg") or "生成失败")
             raise VideoGenerationError(f"视频任务失败：{message}；TASK_ID={task_id}")
         if status not in (0, 1):
@@ -785,6 +881,246 @@ def validate_video_file(path: Path) -> float | None:
     return duration
 
 
+def _dbfs(value: float) -> float:
+    if value <= 0:
+        return float("-inf")
+    return 20.0 * math.log10(value)
+
+
+def _pcm_audio_metrics(
+    pcm: bytes, sample_rate: int = AUDIO_SAMPLE_RATE
+) -> tuple[list[float], float, float]:
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    samples = array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    duration = len(samples) / sample_rate
+    full_seconds = len(samples) // sample_rate
+    levels: list[float] = []
+    for index in range(full_seconds):
+        chunk = samples[index * sample_rate : (index + 1) * sample_rate]
+        if not chunk:
+            continue
+        mean_square = sum(sample * sample for sample in chunk) / len(chunk)
+        levels.append(_dbfs(math.sqrt(mean_square) / 32768.0))
+    peak = max((abs(sample) for sample in samples), default=0) / 32768.0
+    return levels, duration, _dbfs(peak)
+
+
+def _evaluate_audio_metrics(
+    levels: Sequence[float], duration: float, peak_dbfs: float
+) -> list[str]:
+    warnings: list[str] = []
+    if duration < AUDIO_MIN_DURATION:
+        warnings.append(f"音轨仅 {duration:.3f} 秒，短于 {AUDIO_MIN_DURATION:.1f} 秒")
+
+    quiet_seconds = [index for index, level in enumerate(levels) if level < AUDIO_QUIET_DBFS]
+    if quiet_seconds:
+        ranges = ",".join(f"{index}～{index + 1}秒" for index in quiet_seconds)
+        warnings.append(f"整秒响度低于 {AUDIO_QUIET_DBFS:.0f} dBFS：{ranges}")
+
+    jumps = [
+        index
+        for index in range(1, len(levels))
+        if abs(levels[index] - levels[index - 1]) > AUDIO_ADJACENT_JUMP_DB
+    ]
+    if jumps:
+        ranges = ",".join(f"{index - 1}～{index + 1}秒" for index in jumps)
+        warnings.append(f"相邻秒响度跳变超过 {AUDIO_ADJACENT_JUMP_DB:.0f} dB：{ranges}")
+
+    if len(levels) >= 10:
+        front = sum(levels[:6]) / 6
+        back = sum(levels[6:10]) / 4
+        gap = abs(front - back)
+        if gap > AUDIO_FRONT_BACK_GAP_DB:
+            warnings.append(
+                f"前6秒与后4秒平均响度相差 {gap:.1f} dB，"
+                f"超过 {AUDIO_FRONT_BACK_GAP_DB:.0f} dB"
+            )
+
+    if peak_dbfs > AUDIO_CLIPPING_DBFS:
+        warnings.append(f"峰值 {peak_dbfs:.2f} dBFS，存在爆音风险")
+    return warnings
+
+
+def _decode_audio_with_ffmpeg(path: Path, ffmpeg: str) -> bytes:
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise VideoGenerationError(detail or "ffmpeg 无法解码音轨。")
+    return result.stdout
+
+
+def _probe_audio_with_ffprobe(
+    path: Path, ffprobe: str
+) -> tuple[bool, float | None, float | None, int | None]:
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=start_time,duration,channels",
+            "-of",
+            "json",
+            str(path),
+        ],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False, None, None, None
+    try:
+        streams = json.loads(result.stdout).get("streams", [])
+    except (AttributeError, json.JSONDecodeError):
+        return False, None, None, None
+    if not streams or not isinstance(streams[0], dict):
+        return False, None, None, None
+    stream = streams[0]
+    try:
+        duration = float(stream.get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    try:
+        start_time = float(stream.get("start_time"))
+    except (TypeError, ValueError):
+        start_time = None
+    try:
+        channels = int(stream.get("channels"))
+    except (TypeError, ValueError):
+        channels = None
+    return True, duration, start_time, channels
+
+
+def _basic_audio_track_marker(path: Path) -> bool:
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        head = handle.read(2 * 1024 * 1024)
+        if size > len(head):
+            handle.seek(max(size - 2 * 1024 * 1024, 0))
+            tail = handle.read(2 * 1024 * 1024)
+        else:
+            tail = b""
+    sample = head + tail
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return b"soun" in sample
+    if head.startswith(b"\x1aE\xdf\xa3"):
+        return any(marker in sample for marker in (b"A_AAC", b"A_OPUS", b"A_VORBIS"))
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return b"auds" in sample
+    return False
+
+
+def analyze_audio(path: Path) -> AudioQAResult:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            pcm = _decode_audio_with_ffmpeg(path, ffmpeg)
+        except (OSError, subprocess.TimeoutExpired, VideoGenerationError) as exc:
+            marker_present = _basic_audio_track_marker(path)
+            return AudioQAResult(
+                track="unknown" if marker_present else "absent",
+                duration=None,
+                qa="warning",
+                warnings=(
+                    f"无法解码音轨：{exc}"
+                    if marker_present
+                    else "成片没有可识别的音轨",
+                ),
+            )
+        if not pcm:
+            return AudioQAResult(
+                track="absent",
+                duration=0.0,
+                qa="warning",
+                warnings=("成片没有可解码的音轨",),
+            )
+        levels, duration, peak_dbfs = _pcm_audio_metrics(pcm)
+        warnings = _evaluate_audio_metrics(levels, duration, peak_dbfs)
+        return AudioQAResult(
+            track="present",
+            duration=duration,
+            qa="warning" if warnings else "pass",
+            warnings=tuple(warnings),
+            rms_levels=tuple(levels),
+        )
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        present, duration, start_time, channels = _probe_audio_with_ffprobe(path, ffprobe)
+        if not present:
+            return AudioQAResult(
+                track="absent",
+                duration=duration,
+                qa="warning",
+                warnings=("成片没有音轨",),
+            )
+        warnings: list[str] = []
+        if duration is not None and duration < AUDIO_MIN_DURATION:
+            warnings.append(f"音轨仅 {duration:.3f} 秒，短于 {AUDIO_MIN_DURATION:.1f} 秒")
+        if start_time is not None and start_time > 0.1:
+            warnings.append(f"音轨延迟到 {start_time:.3f} 秒才开始")
+        if channels is not None and channels < 1:
+            warnings.append("音轨声道数无效")
+        warnings.append("系统未安装 ffmpeg，已跳过逐秒响度检测")
+        return AudioQAResult(
+            track="present",
+            duration=duration,
+            qa="warning" if len(warnings) > 1 else "skipped",
+            warnings=tuple(warnings),
+        )
+
+    present = _basic_audio_track_marker(path)
+    if not present:
+        return AudioQAResult(
+            track="absent",
+            duration=None,
+            qa="warning",
+            warnings=("容器中没有识别到音轨标记",),
+        )
+    return AudioQAResult(
+        track="present",
+        duration=None,
+        qa="skipped",
+        warnings=("系统未安装 ffmpeg/ffprobe，仅完成容器音轨标记检查",),
+    )
+
+
+def emit_audio_qa(result: AudioQAResult) -> None:
+    emit("AUDIO_TRACK", result.track)
+    emit("AUDIO_DURATION", f"{result.duration:.3f}" if result.duration is not None else "unknown")
+    emit("AUDIO_QA", result.qa)
+    emit("AUDIO_WARNING", "；".join(result.warnings) if result.warnings else "none")
+
+
 def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
     suffix = _video_suffix(url)
     output_path = _unique_output_path(output_dir, suffix)
@@ -822,11 +1158,13 @@ def download_video(url: str, output_dir: Path, attempts: int = 3) -> Path:
             raise VideoGenerationError(last_error or "视频下载失败。")
 
         duration = validate_video_file(part_path)
+        audio_qa = analyze_audio(part_path)
         os.replace(part_path, output_path)
         if duration is None:
             emit("VIDEO_VALIDATION", "container-signature")
         else:
             emit("VIDEO_DURATION", f"{duration:.3f}")
+        emit_audio_qa(audio_qa)
         emit("OUTPUT_PATH", output_path)
         return output_path
     finally:
@@ -921,8 +1259,157 @@ def _stop_cloudflared(
             process.wait(timeout=5)
 
 
+def resolve_cos_settings() -> CosSettings | None:
+    values = {name: os.environ.get(name, "").strip() for name in COS_ENV_NAMES}
+    configured = [name for name, value in values.items() if value]
+    if not configured:
+        return None
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise VideoGenerationError(
+            "腾讯 COS 配置不完整，缺少：" + ", ".join(missing)
+        )
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", values["TENCENT_COS_REGION"]):
+        raise VideoGenerationError("TENCENT_COS_REGION 格式无效。")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", values["TENCENT_COS_BUCKET"]):
+        raise VideoGenerationError("TENCENT_COS_BUCKET 格式无效。")
+    return CosSettings(
+        region=values["TENCENT_COS_REGION"],
+        secret_id=values["TENCENT_COS_SECRET_ID"],
+        secret_key=values["TENCENT_COS_SECRET_KEY"],
+        bucket=values["TENCENT_COS_BUCKET"],
+    )
+
+
+def _cos_signed_url(
+    settings: CosSettings,
+    key: str,
+    method: str,
+    *,
+    expires: int = COS_URL_TTL,
+    now: int | None = None,
+) -> str:
+    timestamp = int(time.time()) if now is None else now
+    key_time = f"{timestamp - 60};{timestamp + expires}"
+    host = f"{settings.bucket}.cos.{settings.region}.myqcloud.com"
+    pathname = quote(f"/{key}", safe="/-_.~")
+    http_headers = f"host={quote(host, safe='-_.~')}"
+    http_string = f"{method.lower()}\n{pathname}\n\n{http_headers}\n"
+    sign_key = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        key_time.encode("utf-8"),
+        hashlib.sha1,
+    ).hexdigest()
+    string_to_sign = (
+        f"sha1\n{key_time}\n"
+        f"{hashlib.sha1(http_string.encode('utf-8')).hexdigest()}\n"
+    )
+    signature = hmac.new(
+        sign_key.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        hashlib.sha1,
+    ).hexdigest()
+    query = urlencode(
+        {
+            "q-sign-algorithm": "sha1",
+            "q-ak": settings.secret_id,
+            "q-sign-time": key_time,
+            "q-key-time": key_time,
+            "q-header-list": "host",
+            "q-url-param-list": "",
+            "q-signature": signature,
+        },
+        quote_via=quote,
+        safe="",
+    )
+    return f"https://{host}{pathname}?{query}"
+
+
+def _cos_curl(
+    method: str,
+    url: str,
+    *,
+    source: Path | None = None,
+    content_type: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [
+        "curl",
+        "--request",
+        method,
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "120",
+    ]
+    if source is not None:
+        command.extend(["--upload-file", str(source)])
+    if content_type is not None:
+        command.extend(["--header", f"Content-Type: {content_type}"])
+    command.append(url)
+    return subprocess.run(
+        command,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+
 @contextlib.contextmanager
-def temporary_public_images(
+def temporary_cos_images(
+    images: Sequence[Path], settings: CosSettings
+) -> Iterator[list[str]]:
+    namespace = f"{COS_KEY_PREFIX}/{uuid.uuid4().hex}"
+    uploaded_keys: list[str] = []
+    urls: list[str] = []
+    cleanup_errors = 0
+    try:
+        for index, source in enumerate(images, start=1):
+            key = f"{namespace}/image_{index:02d}{source.suffix.lower()}"
+            content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+            uploaded_keys.append(key)
+            upload_url = _cos_signed_url(
+                settings,
+                key,
+                "PUT",
+                expires=15 * 60,
+            )
+            upload = _cos_curl(
+                "PUT",
+                upload_url,
+                source=source,
+                content_type=content_type,
+            )
+            if upload.returncode != 0:
+                raise VideoGenerationError(
+                    f"腾讯 COS 临时图片上传失败（curl {upload.returncode}）。"
+                )
+            download_url = _cos_signed_url(settings, key, "GET")
+            _verify_public_url(download_url)
+            urls.append(download_url)
+        emit("IMAGE_UPLOAD_BACKEND", "tencent-cos")
+        emit("IMAGE_UPLOAD", "ready")
+        yield urls
+    except VideoGenerationError:
+        raise
+    except Exception as exc:
+        raise VideoGenerationError(f"腾讯 COS 临时图片上传失败：{exc}") from exc
+    finally:
+        for key in reversed(uploaded_keys):
+            delete_url = _cos_signed_url(settings, key, "DELETE", expires=15 * 60)
+            if _cos_curl("DELETE", delete_url).returncode != 0:
+                cleanup_errors += 1
+        if cleanup_errors:
+            emit("IMAGE_CLEANUP", "warning")
+            emit("IMAGE_CLEANUP_WARNING", "COS 临时对象删除失败，请在存储桶中检查临时前缀。")
+        else:
+            emit("IMAGE_CLEANUP", "ok")
+
+
+@contextlib.contextmanager
+def temporary_cloudflare_images(
     images: Sequence[Path], cloudflared: Path | None = None
 ) -> Iterator[list[str]]:
     cloudflared_path = cloudflared or ensure_cloudflared()[0]
@@ -989,29 +1476,54 @@ def temporary_public_images(
             emit("IMAGE_TUNNEL", "closed")
 
 
+@contextlib.contextmanager
+def temporary_public_images(
+    images: Sequence[Path], backend: UploadBackend
+) -> Iterator[list[str]]:
+    if backend.name == "tencent-cos" and backend.cos is not None:
+        with temporary_cos_images(images, backend.cos) as urls:
+            yield urls
+        return
+    if backend.name == "cloudflare" and backend.cloudflared is not None:
+        with temporary_cloudflare_images(images, backend.cloudflared) as urls:
+            yield urls
+        return
+    raise VideoGenerationError("图片上传后端配置无效。")
+
+
 def run_preflight(
     image_args: Sequence[str], output_arg: str, *, announce: bool = True
-) -> tuple[list[Path], Path, str, Path]:
+) -> tuple[list[Path], Path, str, UploadBackend]:
     require_commands(["curl"])
     images = validate_images(image_args)
     output_dir = validate_output_dir(output_arg)
     api_key, key_source = resolve_api_key()
-    cloudflared, cloudflared_source = ensure_cloudflared()
+    cos_settings = resolve_cos_settings()
+    if cos_settings is not None:
+        backend = UploadBackend("tencent-cos", None, cos_settings)
+        cloudflared_source = None
+    else:
+        cloudflared, cloudflared_source = ensure_cloudflared()
+        backend = UploadBackend("cloudflare", cloudflared, None)
     if announce:
         emit("PREFLIGHT_OK", 1)
         emit("IMAGE_COUNT", len(images))
         emit("OUTPUT_DIR", output_dir)
         emit("KEY_SOURCE", key_source)
-        emit("CLOUDFLARED_SOURCE", cloudflared_source)
-    return images, output_dir, api_key, cloudflared
+        emit("IMAGE_UPLOAD_BACKEND", backend.name)
+        if cloudflared_source is not None:
+            emit("CLOUDFLARED_SOURCE", cloudflared_source)
+    return images, output_dir, api_key, backend
 
 
 def execute(args: argparse.Namespace) -> Path:
     if args.confirmation != CONFIRMATION_PHRASE:
         raise VideoGenerationError(f"必须提供精确确认口令：{CONFIRMATION_PHRASE}")
     prompt = read_prompt(args.prompt_file)
-    images, output_dir, api_key, cloudflared = run_preflight(args.images, args.output_dir)
-    with temporary_public_images(images, cloudflared) as image_urls:
+    emit("PROMPT_CHARS", len(prompt))
+    verify_plan_lock_file(args.plan_lock, args.prompt_file, args.images)
+    images, output_dir, api_key, backend = run_preflight(args.images, args.output_dir)
+    with temporary_public_images(images, backend) as image_urls:
         task_id = submit_task(
             api_key=api_key,
             prompt=prompt,
@@ -1061,6 +1573,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     execute_parser = subparsers.add_parser("execute", help="确认后创建并监控视频任务")
     execute_parser.add_argument("--prompt-file", required=True)
+    execute_parser.add_argument("--plan-lock", required=True)
     execute_parser.add_argument("--images", nargs="+", required=True)
     execute_parser.add_argument("--confirmation", required=True)
     execute_parser.add_argument("--output-dir", default=str(default_output_dir()))

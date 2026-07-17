@@ -213,6 +213,93 @@ class GenerateVideoTests(unittest.TestCase):
         self.assertEqual(key, "windows-test-key")
         self.assertEqual(key_source, "windows-dpapi")
 
+    def test_cos_settings_are_optional_but_must_be_complete(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(gv.resolve_cos_settings())
+
+        with mock.patch.dict(
+            os.environ,
+            {"TENCENT_COS_REGION": "ap-test"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(gv.VideoGenerationError, "配置不完整"):
+                gv.resolve_cos_settings()
+
+        configured = {
+            "TENCENT_COS_REGION": "ap-test",
+            "TENCENT_COS_SECRET_ID": "test-id",
+            "TENCENT_COS_SECRET_KEY": "test-secret",
+            "TENCENT_COS_BUCKET": "test-bucket-123",
+        }
+        with mock.patch.dict(os.environ, configured, clear=True):
+            settings = gv.resolve_cos_settings()
+        self.assertEqual(settings.region, "ap-test")
+        self.assertEqual(settings.bucket, "test-bucket-123")
+
+    def test_cos_signed_url_uses_short_lived_sha1_authorization(self) -> None:
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        url = gv._cos_signed_url(
+            settings,
+            "generate-product-video-prompt/run/image_01.png",
+            "GET",
+            expires=7200,
+            now=1_700_000_000,
+        )
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "bucket-123.cos.ap-test.myqcloud.com")
+        self.assertEqual(query["q-ak"], ["test-id"])
+        self.assertEqual(query["q-sign-time"], ["1699999940;1700007200"])
+        self.assertEqual(query["q-header-list"], ["host"])
+        self.assertEqual(len(query["q-signature"][0]), 40)
+        self.assertNotIn("test-secret", url)
+
+    def test_cos_upload_uses_presigned_urls_and_cleans_objects(self) -> None:
+        image = self.root / "cos-image.png"
+        image.write_bytes(b"png-test")
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        completed = gv.subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+        def signed_url(_settings, _key, method, **_kwargs):
+            return f"https://cos.example.test/{method.lower()}?token=test"
+
+        with mock.patch.object(gv, "_cos_signed_url", side_effect=signed_url), mock.patch.object(
+            gv, "_cos_curl", return_value=completed
+        ) as cos_curl, mock.patch.object(gv, "_verify_public_url") as verify:
+            with gv.temporary_cos_images([image], settings) as urls:
+                self.assertEqual(
+                    urls,
+                    ["https://cos.example.test/get?token=test"],
+                )
+
+        self.assertEqual(cos_curl.call_count, 2)
+        self.assertEqual(cos_curl.call_args_list[0].args[:2], ("PUT", "https://cos.example.test/put?token=test"))
+        self.assertEqual(cos_curl.call_args_list[0].kwargs["source"], image)
+        self.assertEqual(cos_curl.call_args_list[0].kwargs["content_type"], "image/png")
+        self.assertEqual(cos_curl.call_args_list[1].args[:2], ("DELETE", "https://cos.example.test/delete?token=test"))
+        verify.assert_called_once_with(urls[0])
+
+    def test_preflight_prefers_cos_without_cloudflared(self) -> None:
+        image = self.root / "cos-preflight.jpg"
+        image.write_bytes(b"image")
+        output = self.root / "cos-output"
+        output.mkdir(exist_ok=True)
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        with mock.patch.object(gv, "require_commands"), mock.patch.object(
+            gv, "resolve_api_key", return_value=("video-key", "test")
+        ), mock.patch.object(gv, "resolve_cos_settings", return_value=settings), mock.patch.object(
+            gv, "ensure_cloudflared"
+        ) as cloudflared:
+            images, output_dir, api_key, backend = gv.run_preflight(
+                [str(image)], str(output), announce=False
+            )
+        self.assertEqual(images, [image.resolve()])
+        self.assertEqual(output_dir, output.resolve())
+        self.assertEqual(api_key, "video-key")
+        self.assertEqual(backend.name, "tencent-cos")
+        cloudflared.assert_not_called()
+
     @unittest.skipUnless(gv.platform.system() == "Windows", "Windows-only DPAPI test")
     def test_real_windows_dpapi_round_trip(self) -> None:
         secret_path = self.root / "real-windows-dpapi" / "api-key.dpapi"

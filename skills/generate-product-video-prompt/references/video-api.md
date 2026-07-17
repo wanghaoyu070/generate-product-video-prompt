@@ -41,7 +41,11 @@
 
 ## 图片临时传输
 
-把本次图片复制到独立临时目录并改用安全的顺序文件名，只通过绑定到 `127.0.0.1` 的临时 HTTP 服务提供。优先使用系统已有的 `cloudflared`；如果没有，从 Cloudflare 官方 GitHub Release 自动下载匹配当前 macOS/Windows 和 CPU 架构的版本，运行版本校验后缓存到 macOS `~/Library/Caches/generate-product-video-prompt/bin` 或 Windows `%LOCALAPPDATA%\generate-product-video-prompt\bin`。使用 Cloudflare Quick Tunnel 生成临时 HTTPS 地址，并显式传入空配置，避免继承用户目录中的固定 ingress 规则。逐张验证公网可读后再创建任务。隧道必须保持到任务完成，并在成功、失败、超时、中断时关闭；临时目录随后删除。
+四项 `TENCENT_COS_REGION`、`TENCENT_COS_SECRET_ID`、`TENCENT_COS_SECRET_KEY`、`TENCENT_COS_BUCKET` 全部存在时，优先使用腾讯 COS。根据腾讯 COS XML API 的 HMAC-SHA1 请求签名规范生成短期 PUT、GET 和 DELETE URL，使用系统 `curl` 上传到 `generate-product-video-prompt/<随机UUID>/image_NN.<扩展名>`，GET URL 有效期为 7200 秒。逐张验证公网可读后再创建任务。任务成功、失败、超时或中断后逐个删除临时对象；清理失败只输出通用告警，不得记录密钥、Bucket、对象签名或完整 URL。详细配置见 [tencent-cos.md](tencent-cos.md)。
+
+未设置任何 COS 环境变量时使用 Cloudflare：把本次图片复制到独立临时目录并改用安全的顺序文件名，只通过绑定到 `127.0.0.1` 的临时 HTTP 服务提供。优先使用系统已有的 `cloudflared`；如果没有，从 Cloudflare 官方 GitHub Release 自动下载匹配当前 macOS/Windows 和 CPU 架构的版本，运行版本校验后缓存到 macOS `~/Library/Caches/generate-product-video-prompt/bin` 或 Windows `%LOCALAPPDATA%\generate-product-video-prompt\bin`。使用 Cloudflare Quick Tunnel 生成临时 HTTPS 地址，并显式传入空配置，避免继承用户目录中的固定 ingress 规则。逐张验证公网可读后再创建任务。隧道必须保持到任务完成，并在成功、失败、超时、中断时关闭；临时目录随后删除。
+
+COS 变量只设置一部分属于配置错误，预检必须停止，不得静默回退 Cloudflare。
 
 ## 下载与恢复
 

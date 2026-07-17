@@ -1,6 +1,6 @@
 ---
 name: generate-product-video-prompt
-description: 根据用户上传的一张或多张同一商品参考图片，使用商品分析师、创意路由器、导演、分镜师、制片检查和一致性审片的轻量 Agentic 工作流，生成商品档案、导演方案、4～5镜头结构化分镜和固定10秒中文音视频提示词；经用户明确确认后，将已锁定的提示词与图片提交 google_omni 视频API，监控任务、检查成片音轨与响度并下载到桌面。用于 macOS 或 Windows 上的“根据商品图生成视频”“设计商品视频分镜”“修改某个镜头”“确认生成视频”“做10秒带声音的商品展示视频”“检查视频声音”“继续查询视频任务”等请求；收费生成前必须经过固定口令确认。
+description: 根据用户上传的一张或多张同一商品参考图片，使用商品分析师、创意路由器、导演、分镜师、制片检查和一致性审片的轻量 Agentic 工作流，生成商品档案、导演方案、4～5镜头结构化分镜和固定10秒中文音视频提示词；经用户明确确认后，通过腾讯 COS 短期预签名地址或 Cloudflare 临时隧道上传图片，将已锁定的提示词与图片提交 google_omni 视频API，监控任务、检查成片音轨与响度并下载到桌面。用于 macOS 或 Windows 上的“根据商品图生成视频”“设计商品视频分镜”“修改某个镜头”“确认生成视频”“做10秒带声音的商品展示视频”“接入对象存储”“检查视频声音”“继续查询视频任务”等请求；收费生成前必须经过固定口令确认。
 ---
 
 # 商品视频导演与成片生成器
@@ -9,7 +9,7 @@ description: 根据用户上传的一张或多张同一商品参考图片，使�
 
 把商品图片转化为经过规划、审片和确定性编译的 10 秒商品视频方案，而不是直接写一段即兴提示词。默认生成一份商品档案、一个创意路线、一个导演方案和 4～5 个包含首帧—运动—尾帧的连续镜头；用户确认最新版方案后，只调用一次收费视频 API，将成片下载到桌面并执行音频质量检查。
 
-内部角色由当前 Codex 依次完成，不调用额外外部 LLM、图像模型或视频模型。安装后用户仍只需要配置一个视频 API Key。
+内部角色由当前 Codex 依次完成，不调用额外外部 LLM、图像模型或视频模型。默认 Cloudflare 通道仍只需要一个视频 API Key；腾讯 COS 是解决临时隧道受限问题的可选上传通道。
 
 ## 收费操作安全规则
 
@@ -64,7 +64,7 @@ Windows 使用 `py -3` 和 Windows 临时目录。编译失败时按错误修改
 2. 完整读取 [references/video-api.md](references/video-api.md)。
 3. 判断系统并选择 Python 命令：macOS 优先 `python3`，Windows 优先 `py -3`，不可用时再寻找 `python`。
 4. 先运行 `plan_video.py verify`，确认提示词、图片内容和图片顺序仍与最新版计划锁一致。失败时停止并重新规划或编译，不得创建任务。
-5. 运行 `generate_video.py preflight`。预检会检查图片、密钥、桌面路径和 Cloudflare 依赖；失败时停止，不得创建任务。缺少密钥时要求用户在自己的终端运行 `configure-key`，不得让用户在对话中粘贴密钥。
+5. 运行 `generate_video.py preflight`。预检会检查图片、密钥、桌面路径和图片上传后端：四项 `TENCENT_COS_*` 环境变量齐全时优先使用腾讯 COS，否则使用 Cloudflare；COS 变量只配置一部分时必须停止并指出缺项，不得静默回退。失败时停止，不得创建任务。缺少视频密钥时要求用户在自己的终端运行 `configure-key`，不得让用户在对话中粘贴任何密钥。
 6. 预检通过后运行 `execute`，原样传入计划锁、编译提示词、对应图片和固定确认口令：
 
 ```bash
@@ -83,9 +83,9 @@ py -3 "$HOME\.codex\skills\generate-product-video-prompt\scripts\generate_video.
   --confirmation 确认生成视频
 ```
 
-7. 运行期间关注 `PROMPT_CHARS=`、`PLAN_ID=`、`TASK_ID=`、`STATUS=`、`FAILURE_STAGE=`、`PROVIDER_CREATED_AT=`、`PROVIDER_UPDATED_AT=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
+7. 运行期间关注 `PROMPT_CHARS=`、`PLAN_ID=`、`IMAGE_UPLOAD_BACKEND=`、`IMAGE_UPLOAD=`、`IMAGE_CLEANUP=`、`TASK_ID=`、`STATUS=`、`FAILURE_STAGE=`、`PROVIDER_CREATED_AT=`、`PROVIDER_UPDATED_AT=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
 8. 成功后报告桌面成片路径。`AUDIO_QA=warning` 时报告具体音轨异常；`AUDIO_QA=skipped` 时说明只完成基础检查。音频异常不得删除成片、修改原音轨或自动重新生成。
-9. 失败或超时时报告任务 ID、错误、失败阶段和供应商时间字段，不得重新提交。成功、失败或中断后关闭图片隧道并清理临时计划、提示词、计划锁和暂存图片。
+9. 失败或超时时报告任务 ID、错误、失败阶段和供应商时间字段，不得重新提交。成功、失败或中断后删除 COS 临时对象或关闭图片隧道，并清理临时计划、提示词、计划锁和暂存图片。`IMAGE_CLEANUP=warning` 时提醒用户检查 COS 中的临时前缀，不得因此删除成片或重新提交。
 
 ## 恢复已有任务
 
@@ -101,6 +101,10 @@ Windows 使用同一 `resume` 子命令并通过 `py -3` 运行。恢复查询�
 ## 首次密钥配置
 
 用户唯一需要手动配置的是 API Key。`configure-key` 在 macOS 写入当前用户钥匙串，在 Windows 使用当前用户 DPAPI 加密后写入 `%APPDATA%\generate-product-video-prompt\api-key.dpapi`。环境变量 `WUYINKEJI_API_KEY` 始终具有最高优先级。密钥只在用户本机终端配置，不得保存到 Skill、Git、计划文件或对话内容。
+
+## 可选腾讯 COS 图片上传
+
+Cloudflare 临时隧道受网络或代理限制时，完整读取 [references/tencent-cos.md](references/tencent-cos.md)。只有四项 COS 环境变量全部存在时启用 COS，并在预检中输出 `IMAGE_UPLOAD_BACKEND=tencent-cos`。COS 对象必须使用随机临时前缀、2 小时预签名 GET 地址，并在任务结束后删除；不得输出 Bucket、SecretId、SecretKey、对象签名或完整预签名 URL。未配置任何 COS 变量时继续使用 Cloudflare，保持原有安装体验。
 
 ## 用户要求覆盖规则
 

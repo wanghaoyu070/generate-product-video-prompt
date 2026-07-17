@@ -9,9 +9,12 @@ import contextlib
 import datetime as dt
 import functools
 import getpass
+import hashlib
+import hmac
 import http.server
 import json
 import math
+import mimetypes
 import os
 from pathlib import Path
 import platform
@@ -53,6 +56,14 @@ AUDIO_CLIPPING_DBFS = -0.1
 CLOUDFLARED_RELEASE_BASE = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download"
 )
+COS_ENV_NAMES = (
+    "TENCENT_COS_REGION",
+    "TENCENT_COS_SECRET_ID",
+    "TENCENT_COS_SECRET_KEY",
+    "TENCENT_COS_BUCKET",
+)
+COS_URL_TTL = 2 * 60 * 60
+COS_KEY_PREFIX = "generate-product-video-prompt"
 
 
 class VideoGenerationError(RuntimeError):
@@ -65,6 +76,19 @@ class AudioQAResult(NamedTuple):
     qa: str
     warnings: tuple[str, ...]
     rms_levels: tuple[float, ...] = ()
+
+
+class CosSettings(NamedTuple):
+    region: str
+    secret_id: str
+    secret_key: str
+    bucket: str
+
+
+class UploadBackend(NamedTuple):
+    name: str
+    cloudflared: Path | None
+    cos: CosSettings | None
 
 
 def _configure_console_utf8() -> None:
@@ -1235,8 +1259,157 @@ def _stop_cloudflared(
             process.wait(timeout=5)
 
 
+def resolve_cos_settings() -> CosSettings | None:
+    values = {name: os.environ.get(name, "").strip() for name in COS_ENV_NAMES}
+    configured = [name for name, value in values.items() if value]
+    if not configured:
+        return None
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise VideoGenerationError(
+            "腾讯 COS 配置不完整，缺少：" + ", ".join(missing)
+        )
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", values["TENCENT_COS_REGION"]):
+        raise VideoGenerationError("TENCENT_COS_REGION 格式无效。")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", values["TENCENT_COS_BUCKET"]):
+        raise VideoGenerationError("TENCENT_COS_BUCKET 格式无效。")
+    return CosSettings(
+        region=values["TENCENT_COS_REGION"],
+        secret_id=values["TENCENT_COS_SECRET_ID"],
+        secret_key=values["TENCENT_COS_SECRET_KEY"],
+        bucket=values["TENCENT_COS_BUCKET"],
+    )
+
+
+def _cos_signed_url(
+    settings: CosSettings,
+    key: str,
+    method: str,
+    *,
+    expires: int = COS_URL_TTL,
+    now: int | None = None,
+) -> str:
+    timestamp = int(time.time()) if now is None else now
+    key_time = f"{timestamp - 60};{timestamp + expires}"
+    host = f"{settings.bucket}.cos.{settings.region}.myqcloud.com"
+    pathname = quote(f"/{key}", safe="/-_.~")
+    http_headers = f"host={quote(host, safe='-_.~')}"
+    http_string = f"{method.lower()}\n{pathname}\n\n{http_headers}\n"
+    sign_key = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        key_time.encode("utf-8"),
+        hashlib.sha1,
+    ).hexdigest()
+    string_to_sign = (
+        f"sha1\n{key_time}\n"
+        f"{hashlib.sha1(http_string.encode('utf-8')).hexdigest()}\n"
+    )
+    signature = hmac.new(
+        sign_key.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        hashlib.sha1,
+    ).hexdigest()
+    query = urlencode(
+        {
+            "q-sign-algorithm": "sha1",
+            "q-ak": settings.secret_id,
+            "q-sign-time": key_time,
+            "q-key-time": key_time,
+            "q-header-list": "host",
+            "q-url-param-list": "",
+            "q-signature": signature,
+        },
+        quote_via=quote,
+        safe="",
+    )
+    return f"https://{host}{pathname}?{query}"
+
+
+def _cos_curl(
+    method: str,
+    url: str,
+    *,
+    source: Path | None = None,
+    content_type: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [
+        "curl",
+        "--request",
+        method,
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "120",
+    ]
+    if source is not None:
+        command.extend(["--upload-file", str(source)])
+    if content_type is not None:
+        command.extend(["--header", f"Content-Type: {content_type}"])
+    command.append(url)
+    return subprocess.run(
+        command,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+
 @contextlib.contextmanager
-def temporary_public_images(
+def temporary_cos_images(
+    images: Sequence[Path], settings: CosSettings
+) -> Iterator[list[str]]:
+    namespace = f"{COS_KEY_PREFIX}/{uuid.uuid4().hex}"
+    uploaded_keys: list[str] = []
+    urls: list[str] = []
+    cleanup_errors = 0
+    try:
+        for index, source in enumerate(images, start=1):
+            key = f"{namespace}/image_{index:02d}{source.suffix.lower()}"
+            content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+            uploaded_keys.append(key)
+            upload_url = _cos_signed_url(
+                settings,
+                key,
+                "PUT",
+                expires=15 * 60,
+            )
+            upload = _cos_curl(
+                "PUT",
+                upload_url,
+                source=source,
+                content_type=content_type,
+            )
+            if upload.returncode != 0:
+                raise VideoGenerationError(
+                    f"腾讯 COS 临时图片上传失败（curl {upload.returncode}）。"
+                )
+            download_url = _cos_signed_url(settings, key, "GET")
+            _verify_public_url(download_url)
+            urls.append(download_url)
+        emit("IMAGE_UPLOAD_BACKEND", "tencent-cos")
+        emit("IMAGE_UPLOAD", "ready")
+        yield urls
+    except VideoGenerationError:
+        raise
+    except Exception as exc:
+        raise VideoGenerationError(f"腾讯 COS 临时图片上传失败：{exc}") from exc
+    finally:
+        for key in reversed(uploaded_keys):
+            delete_url = _cos_signed_url(settings, key, "DELETE", expires=15 * 60)
+            if _cos_curl("DELETE", delete_url).returncode != 0:
+                cleanup_errors += 1
+        if cleanup_errors:
+            emit("IMAGE_CLEANUP", "warning")
+            emit("IMAGE_CLEANUP_WARNING", "COS 临时对象删除失败，请在存储桶中检查临时前缀。")
+        else:
+            emit("IMAGE_CLEANUP", "ok")
+
+
+@contextlib.contextmanager
+def temporary_cloudflare_images(
     images: Sequence[Path], cloudflared: Path | None = None
 ) -> Iterator[list[str]]:
     cloudflared_path = cloudflared or ensure_cloudflared()[0]
@@ -1303,21 +1476,44 @@ def temporary_public_images(
             emit("IMAGE_TUNNEL", "closed")
 
 
+@contextlib.contextmanager
+def temporary_public_images(
+    images: Sequence[Path], backend: UploadBackend
+) -> Iterator[list[str]]:
+    if backend.name == "tencent-cos" and backend.cos is not None:
+        with temporary_cos_images(images, backend.cos) as urls:
+            yield urls
+        return
+    if backend.name == "cloudflare" and backend.cloudflared is not None:
+        with temporary_cloudflare_images(images, backend.cloudflared) as urls:
+            yield urls
+        return
+    raise VideoGenerationError("图片上传后端配置无效。")
+
+
 def run_preflight(
     image_args: Sequence[str], output_arg: str, *, announce: bool = True
-) -> tuple[list[Path], Path, str, Path]:
+) -> tuple[list[Path], Path, str, UploadBackend]:
     require_commands(["curl"])
     images = validate_images(image_args)
     output_dir = validate_output_dir(output_arg)
     api_key, key_source = resolve_api_key()
-    cloudflared, cloudflared_source = ensure_cloudflared()
+    cos_settings = resolve_cos_settings()
+    if cos_settings is not None:
+        backend = UploadBackend("tencent-cos", None, cos_settings)
+        cloudflared_source = None
+    else:
+        cloudflared, cloudflared_source = ensure_cloudflared()
+        backend = UploadBackend("cloudflare", cloudflared, None)
     if announce:
         emit("PREFLIGHT_OK", 1)
         emit("IMAGE_COUNT", len(images))
         emit("OUTPUT_DIR", output_dir)
         emit("KEY_SOURCE", key_source)
-        emit("CLOUDFLARED_SOURCE", cloudflared_source)
-    return images, output_dir, api_key, cloudflared
+        emit("IMAGE_UPLOAD_BACKEND", backend.name)
+        if cloudflared_source is not None:
+            emit("CLOUDFLARED_SOURCE", cloudflared_source)
+    return images, output_dir, api_key, backend
 
 
 def execute(args: argparse.Namespace) -> Path:
@@ -1326,8 +1522,8 @@ def execute(args: argparse.Namespace) -> Path:
     prompt = read_prompt(args.prompt_file)
     emit("PROMPT_CHARS", len(prompt))
     verify_plan_lock_file(args.plan_lock, args.prompt_file, args.images)
-    images, output_dir, api_key, cloudflared = run_preflight(args.images, args.output_dir)
-    with temporary_public_images(images, cloudflared) as image_urls:
+    images, output_dir, api_key, backend = run_preflight(args.images, args.output_dir)
+    with temporary_public_images(images, backend) as image_urls:
         task_id = submit_task(
             api_key=api_key,
             prompt=prompt,

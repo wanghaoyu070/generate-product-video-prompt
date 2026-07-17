@@ -1,6 +1,6 @@
 ---
 name: generate-product-video-prompt
-description: 根据用户上传的一张或多张同一商品参考图片，使用商品分析师、创意路由器、导演、分镜师、制片检查和一致性审片的轻量 Agentic 工作流，生成商品档案、导演方案、4～5镜头结构化分镜和固定10秒中文音视频提示词；经用户明确确认后，通过腾讯 COS 短期预签名地址或 Cloudflare 临时隧道上传图片，将已锁定的提示词与图片提交 google_omni 视频API，监控任务、检查成片音轨与响度并下载到桌面。用于 macOS 或 Windows 上的“根据商品图生成视频”“设计商品视频分镜”“修改某个镜头”“确认生成视频”“做10秒带声音的商品展示视频”“接入对象存储”“检查视频声音”“继续查询视频任务”等请求；收费生成前必须经过固定口令确认。
+description: 根据用户上传的一张或多张同一商品参考图片，使用商品分析师、创意路由器、导演、分镜师、制片检查和一致性审片的轻量 Agentic 工作流，生成商品档案、导演方案、4～5镜头结构化分镜和固定10秒中文音视频提示词；经用户明确确认后，通过腾讯 COS 随机临时公开对象的纯 HTTPS 地址或 Cloudflare 临时隧道上传图片，将已锁定的提示词与图片提交 google_omni 视频API，监控任务、检查成片音轨与响度并下载到桌面。用于 macOS 或 Windows 上的“根据商品图生成视频”“设计商品视频分镜”“修改某个镜头”“确认生成视频”“做10秒带声音的商品展示视频”“接入对象存储”“检查视频声音”“继续查询视频任务”等请求；收费生成前必须经过固定口令确认。
 ---
 
 # 商品视频导演与成片生成器
@@ -83,7 +83,7 @@ py -3 "$HOME\.codex\skills\generate-product-video-prompt\scripts\generate_video.
   --confirmation 确认生成视频
 ```
 
-7. 运行期间关注 `PROMPT_CHARS=`、`PLAN_ID=`、`IMAGE_UPLOAD_BACKEND=`、`IMAGE_UPLOAD=`、`IMAGE_CLEANUP=`、`TASK_ID=`、`STATUS=`、`FAILURE_STAGE=`、`PROVIDER_CREATED_AT=`、`PROVIDER_UPDATED_AT=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
+7. 运行期间关注 `PROMPT_CHARS=`、`PLAN_ID=`、`IMAGE_UPLOAD_BACKEND=`、`IMAGE_ACCESS=`、`IMAGE_UPLOAD=`、`IMAGE_CLEANUP=`、`TASK_ID=`、`STATUS=`、`FAILURE_STAGE=`、`PROVIDER_CREATED_AT=`、`PROVIDER_UPDATED_AT=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
 8. 成功后报告桌面成片路径。`AUDIO_QA=warning` 时报告具体音轨异常；`AUDIO_QA=skipped` 时说明只完成基础检查。音频异常不得删除成片、修改原音轨或自动重新生成。
 9. 失败或超时时报告任务 ID、错误、失败阶段和供应商时间字段，不得重新提交。成功、失败或中断后删除 COS 临时对象或关闭图片隧道，并清理临时计划、提示词、计划锁和暂存图片。`IMAGE_CLEANUP=warning` 时提醒用户检查 COS 中的临时前缀，不得因此删除成片或重新提交。
 
@@ -104,7 +104,7 @@ Windows 使用同一 `resume` 子命令并通过 `py -3` 运行。恢复查询�
 
 ## 可选腾讯 COS 图片上传
 
-Cloudflare 临时隧道受网络或代理限制时，完整读取 [references/tencent-cos.md](references/tencent-cos.md)。只有四项 COS 环境变量全部存在时启用 COS，并在预检中输出 `IMAGE_UPLOAD_BACKEND=tencent-cos`。COS 对象必须使用随机临时前缀、2 小时预签名 GET 地址，并在任务结束后删除；不得输出 Bucket、SecretId、SecretKey、对象签名或完整预签名 URL。未配置任何 COS 变量时继续使用 Cloudflare，保持原有安装体验。
+Cloudflare 临时隧道受网络或代理限制时，完整读取 [references/tencent-cos.md](references/tencent-cos.md)。只有四项 COS 环境变量全部存在时启用 COS，并在预检中输出 `IMAGE_UPLOAD_BACKEND=tencent-cos`。COS 必须保持 Bucket 默认私有，只将随机临时前缀下的本次对象设为 `public-read`，向视频接口提供不带签名查询参数的纯 HTTPS URL，并在任务结束后删除；不得输出 Bucket、SecretId、SecretKey、对象签名或完整对象 URL。如果 Bucket 阻止公共访问或密钥无权设置对象 ACL，必须在收费提交前停止。未配置任何 COS 变量时继续使用 Cloudflare，保持原有安装体验。
 
 ## 用户要求覆盖规则
 

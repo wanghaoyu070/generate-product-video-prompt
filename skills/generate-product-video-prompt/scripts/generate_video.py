@@ -28,7 +28,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, NamedTuple, Sequence
+from typing import Any, Iterator, Mapping, NamedTuple, Sequence
 from urllib.parse import quote, urlencode, urlparse
 import uuid
 
@@ -62,8 +62,8 @@ COS_ENV_NAMES = (
     "TENCENT_COS_SECRET_KEY",
     "TENCENT_COS_BUCKET",
 )
-COS_URL_TTL = 2 * 60 * 60
 COS_KEY_PREFIX = "generate-product-video-prompt"
+COS_CONTROL_URL_TTL = 15 * 60
 
 
 class VideoGenerationError(RuntimeError):
@@ -1197,8 +1197,13 @@ def _wait_for_tunnel_url(
     raise VideoGenerationError("Cloudflare 临时隧道启动失败。" + (f" {detail}" if detail else ""))
 
 
-def _verify_public_url(url: str, attempts: int = 6) -> None:
-    last_error = ""
+def _verify_public_url(
+    url: str,
+    attempts: int = 6,
+    *,
+    failure_message: str = "临时图片公网验证失败",
+) -> None:
+    last_returncode = 0
     for attempt in range(1, attempts + 1):
         result = subprocess.run(
             [
@@ -1223,10 +1228,10 @@ def _verify_public_url(url: str, attempts: int = 6) -> None:
         )
         if result.returncode == 0:
             return
-        last_error = result.stderr.strip()
+        last_returncode = result.returncode
         if attempt < attempts:
             time.sleep(min(attempt * 2, 6))
-    raise VideoGenerationError(f"临时图片公网验证失败：{last_error or url}")
+    raise VideoGenerationError(f"{failure_message}（curl {last_returncode}）。")
 
 
 def _cloudflared_popen_kwargs(system: str | None = None) -> dict[str, Any]:
@@ -1286,14 +1291,27 @@ def _cos_signed_url(
     key: str,
     method: str,
     *,
-    expires: int = COS_URL_TTL,
+    expires: int = COS_CONTROL_URL_TTL,
     now: int | None = None,
+    signed_headers: Mapping[str, str] | None = None,
 ) -> str:
     timestamp = int(time.time()) if now is None else now
     key_time = f"{timestamp - 60};{timestamp + expires}"
     host = f"{settings.bucket}.cos.{settings.region}.myqcloud.com"
     pathname = quote(f"/{key}", safe="/-_.~")
-    http_headers = f"host={quote(host, safe='-_.~')}"
+    headers = {"host": host}
+    if signed_headers:
+        headers.update(
+            {
+                name.strip().lower(): value.strip()
+                for name, value in signed_headers.items()
+            }
+        )
+    header_names = sorted(headers)
+    http_headers = "&".join(
+        f"{quote(name, safe='-_.~')}={quote(headers[name], safe='-_.~')}"
+        for name in header_names
+    )
     http_string = f"{method.lower()}\n{pathname}\n\n{http_headers}\n"
     sign_key = hmac.new(
         settings.secret_key.encode("utf-8"),
@@ -1315,7 +1333,7 @@ def _cos_signed_url(
             "q-ak": settings.secret_id,
             "q-sign-time": key_time,
             "q-key-time": key_time,
-            "q-header-list": "host",
+            "q-header-list": ";".join(header_names),
             "q-url-param-list": "",
             "q-signature": signature,
         },
@@ -1325,12 +1343,19 @@ def _cos_signed_url(
     return f"https://{host}{pathname}?{query}"
 
 
+def _cos_public_object_url(settings: CosSettings, key: str) -> str:
+    host = f"{settings.bucket}.cos.{settings.region}.myqcloud.com"
+    pathname = quote(f"/{key}", safe="/-_.~")
+    return f"https://{host}{pathname}"
+
+
 def _cos_curl(
     method: str,
     url: str,
     *,
     source: Path | None = None,
     content_type: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         "curl",
@@ -1346,6 +1371,9 @@ def _cos_curl(
         command.extend(["--upload-file", str(source)])
     if content_type is not None:
         command.extend(["--header", f"Content-Type: {content_type}"])
+    if headers:
+        for name, value in sorted(headers.items()):
+            command.extend(["--header", f"{name}: {value}"])
     command.append(url)
     return subprocess.run(
         command,
@@ -1369,27 +1397,36 @@ def temporary_cos_images(
         for index, source in enumerate(images, start=1):
             key = f"{namespace}/image_{index:02d}{source.suffix.lower()}"
             content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+            public_read_headers = {"x-cos-acl": "public-read"}
             uploaded_keys.append(key)
             upload_url = _cos_signed_url(
                 settings,
                 key,
                 "PUT",
-                expires=15 * 60,
+                signed_headers=public_read_headers,
             )
             upload = _cos_curl(
                 "PUT",
                 upload_url,
                 source=source,
                 content_type=content_type,
+                headers=public_read_headers,
             )
             if upload.returncode != 0:
                 raise VideoGenerationError(
                     f"腾讯 COS 临时图片上传失败（curl {upload.returncode}）。"
                 )
-            download_url = _cos_signed_url(settings, key, "GET")
-            _verify_public_url(download_url)
-            urls.append(download_url)
+            public_url = _cos_public_object_url(settings, key)
+            _verify_public_url(
+                public_url,
+                failure_message=(
+                    "COS 临时对象无法匿名读取；请允许对象级 public-read "
+                    "并检查 Bucket 是否阻止公共访问"
+                ),
+            )
+            urls.append(public_url)
         emit("IMAGE_UPLOAD_BACKEND", "tencent-cos")
+        emit("IMAGE_ACCESS", "temporary-public-read")
         emit("IMAGE_UPLOAD", "ready")
         yield urls
     except VideoGenerationError:
@@ -1398,7 +1435,7 @@ def temporary_cos_images(
         raise VideoGenerationError(f"腾讯 COS 临时图片上传失败：{exc}") from exc
     finally:
         for key in reversed(uploaded_keys):
-            delete_url = _cos_signed_url(settings, key, "DELETE", expires=15 * 60)
+            delete_url = _cos_signed_url(settings, key, "DELETE")
             if _cos_curl("DELETE", delete_url).returncode != 0:
                 cleanup_errors += 1
         if cleanup_errors:

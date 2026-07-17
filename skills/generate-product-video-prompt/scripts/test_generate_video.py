@@ -241,21 +241,33 @@ class GenerateVideoTests(unittest.TestCase):
         url = gv._cos_signed_url(
             settings,
             "generate-product-video-prompt/run/image_01.png",
-            "GET",
-            expires=7200,
+            "PUT",
             now=1_700_000_000,
+            signed_headers={"x-cos-acl": "public-read"},
         )
         parsed = urlparse(url)
         query = parse_qs(parsed.query, keep_blank_values=True)
         self.assertEqual(parsed.scheme, "https")
         self.assertEqual(parsed.netloc, "bucket-123.cos.ap-test.myqcloud.com")
         self.assertEqual(query["q-ak"], ["test-id"])
-        self.assertEqual(query["q-sign-time"], ["1699999940;1700007200"])
-        self.assertEqual(query["q-header-list"], ["host"])
+        self.assertEqual(query["q-sign-time"], ["1699999940;1700000900"])
+        self.assertEqual(query["q-header-list"], ["host;x-cos-acl"])
         self.assertEqual(len(query["q-signature"][0]), 40)
         self.assertNotIn("test-secret", url)
 
-    def test_cos_upload_uses_presigned_urls_and_cleans_objects(self) -> None:
+    def test_cos_public_object_url_has_no_signature_query(self) -> None:
+        settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
+        url = gv._cos_public_object_url(
+            settings,
+            "generate-product-video-prompt/run/image 01.png",
+        )
+        parsed = urlparse(url)
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "bucket-123.cos.ap-test.myqcloud.com")
+        self.assertEqual(parsed.path, "/generate-product-video-prompt/run/image%2001.png")
+        self.assertEqual(parsed.query, "")
+
+    def test_cos_upload_uses_temporary_public_read_and_cleans_objects(self) -> None:
         image = self.root / "cos-image.png"
         image.write_bytes(b"png-test")
         settings = gv.CosSettings("ap-test", "test-id", "test-secret", "bucket-123")
@@ -265,20 +277,42 @@ class GenerateVideoTests(unittest.TestCase):
             return f"https://cos.example.test/{method.lower()}?token=test"
 
         with mock.patch.object(gv, "_cos_signed_url", side_effect=signed_url), mock.patch.object(
+            gv,
+            "_cos_public_object_url",
+            return_value="https://cos.example.test/public/image.png",
+        ), mock.patch.object(
             gv, "_cos_curl", return_value=completed
         ) as cos_curl, mock.patch.object(gv, "_verify_public_url") as verify:
             with gv.temporary_cos_images([image], settings) as urls:
                 self.assertEqual(
                     urls,
-                    ["https://cos.example.test/get?token=test"],
+                    ["https://cos.example.test/public/image.png"],
                 )
 
         self.assertEqual(cos_curl.call_count, 2)
         self.assertEqual(cos_curl.call_args_list[0].args[:2], ("PUT", "https://cos.example.test/put?token=test"))
         self.assertEqual(cos_curl.call_args_list[0].kwargs["source"], image)
         self.assertEqual(cos_curl.call_args_list[0].kwargs["content_type"], "image/png")
+        self.assertEqual(
+            cos_curl.call_args_list[0].kwargs["headers"],
+            {"x-cos-acl": "public-read"},
+        )
         self.assertEqual(cos_curl.call_args_list[1].args[:2], ("DELETE", "https://cos.example.test/delete?token=test"))
-        verify.assert_called_once_with(urls[0])
+        self.assertEqual(verify.call_args.args[0], urls[0])
+        self.assertNotIn("?", urls[0])
+
+    def test_cos_curl_sends_public_read_header(self) -> None:
+        completed = gv.subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with mock.patch.object(gv.subprocess, "run", return_value=completed) as run:
+            gv._cos_curl(
+                "PUT",
+                "https://cos.example.test/upload?token=test",
+                source=self.root / "cos-image.png",
+                content_type="image/png",
+                headers={"x-cos-acl": "public-read"},
+            )
+        command = run.call_args.args[0]
+        self.assertIn("x-cos-acl: public-read", command)
 
     def test_preflight_prefers_cos_without_cloudflared(self) -> None:
         image = self.root / "cos-preflight.jpg"

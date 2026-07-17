@@ -37,8 +37,10 @@ $env:TENCENT_COS_BUCKET="你的Bucket-AppId"
 
 1. `preflight` 检查四项变量；只配置一部分时直接失败。
 2. 为每次执行创建随机对象前缀，不上传原始文件名。
-3. 逐张上传并生成 7200 秒 HTTPS 预签名 GET URL。
-4. 验证 URL 公网可读后，才允许调用收费视频接口。
+3. 上传时通过对象级 `x-cos-acl: public-read` 仅公开本次随机临时对象；不修改 Bucket ACL。
+4. 向视频接口提供不带签名查询参数的纯 HTTPS URL，逐张验证匿名公网可读后才允许调用收费接口。
 5. 任务结束后删除全部临时对象。删除失败时输出 `IMAGE_CLEANUP=warning`，但不删除成片、不重复生成。
 
-所用 SecretKey、Bucket、对象签名和完整预签名 URL 不得出现在日志或回复中。
+Bucket 可保持私有。如果开启了“阻止公共访问”或 CAM 密钥没有设置对象 ACL 的权限，匿名验证会在收费提交前失败。此时只允许随机临时前缀下的对象级 `public-read`，不得将整个 Bucket 设为公开写入或公开读写。建议为临时前缀配置 1 天生命周期规则作为清理兜底。
+
+所用 SecretKey、Bucket、对象签名和完整对象 URL 不得出现在日志或回复中。

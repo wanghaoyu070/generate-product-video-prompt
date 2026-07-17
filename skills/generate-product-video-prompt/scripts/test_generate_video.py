@@ -144,26 +144,49 @@ class GenerateVideoTests(unittest.TestCase):
         with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
             gv.read_prompt(str(prompt))
 
-    def test_prompt_spec_requires_continuous_audio_for_every_segment(self) -> None:
+    def test_prompt_spec_requires_dynamic_agentic_storyboard(self) -> None:
         spec = PROMPT_SPEC_PATH.read_text(encoding="utf-8")
         self.assertIn("背景音乐必须从 0.0 秒立即开始", spec)
-        self.assertIn("与动作同步的声音", spec)
-        boundaries = (
-            "0.0～0.7 秒",
-            "0.7～1.6 秒",
-            "1.6～2.5 秒",
-            "2.5～3.4 秒",
-            "3.4～3.8 秒",
-            "3.8～5.0 秒",
-            "5.0～6.1 秒",
-            "6.1～7.5 秒",
-            "7.5～8.4 秒",
-            "8.4～9.2 秒",
-            "9.2～10.0 秒",
+        self.assertIn("规划 4～5 个镜头", spec)
+        self.assertIn("每个镜头至少 1.2 秒", spec)
+        self.assertIn("静态开始画面", spec)
+        self.assertIn("静态结束画面", spec)
+        self.assertNotIn("0.0～0.7 秒", spec)
+
+    def test_plan_lock_verification_reports_plan_id(self) -> None:
+        completed = gv.subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="PLAN_LOCK=valid\nPLAN_ID=plan-test-123\n",
+            stderr="",
         )
-        for boundary in boundaries:
-            line = next(line for line in spec.splitlines() if line.startswith(f"- {boundary}"))
-            self.assertTrue(any(word in line for word in ("音乐", "音效", "声音")), boundary)
+        with mock.patch.object(gv.subprocess, "run", return_value=completed) as run:
+            plan_id = gv.verify_plan_lock_file(
+                "plan.lock.json",
+                "prompt.txt",
+                ["image.jpg"],
+            )
+        self.assertEqual(plan_id, "plan-test-123")
+        command = run.call_args.args[0]
+        self.assertIn("plan_video.py", command[1])
+        self.assertIn("verify", command)
+
+    def test_plan_lock_failure_stops_before_preflight(self) -> None:
+        prompt = self.root / "locked-prompt.txt"
+        prompt.write_text(gv.PROMPT_PREFIX + "测试", encoding="utf-8")
+        args = argparse.Namespace(
+            confirmation=gv.CONFIRMATION_PHRASE,
+            prompt_file=str(prompt),
+            plan_lock="missing.lock.json",
+            images=[str(self.root / "image.jpg")],
+            output_dir=str(self.root),
+        )
+        with mock.patch.object(
+            gv, "verify_plan_lock_file", side_effect=gv.VideoGenerationError("旧确认已失效")
+        ), mock.patch.object(gv, "run_preflight") as preflight:
+            with self.assertRaisesRegex(gv.VideoGenerationError, "旧确认已失效"):
+                gv.execute(args)
+        preflight.assert_not_called()
 
     def test_windows_dpapi_key_configuration_and_resolution(self) -> None:
         secret_path = self.root / "windows" / "api-key.dpapi"
@@ -469,7 +492,13 @@ class GenerateVideoTests(unittest.TestCase):
         self.assertEqual(self.state["submit_count"], 0)
 
     def test_wrong_confirmation_stops_before_preflight(self) -> None:
-        args = argparse.Namespace(confirmation="开始吧", prompt_file="missing", images=[], output_dir="missing")
+        args = argparse.Namespace(
+            confirmation="开始吧",
+            prompt_file="missing",
+            plan_lock="missing",
+            images=[],
+            output_dir="missing",
+        )
         with self.assertRaisesRegex(gv.VideoGenerationError, gv.CONFIRMATION_PHRASE):
             gv.execute(args)
 

@@ -7,6 +7,7 @@
 - 密钥：优先读取环境变量 `WUYINKEJI_API_KEY`；否则 macOS 读取钥匙串服务 `codex.wuyinkeji.google-omni`，Windows 使用当前用户 DPAPI 解密 `%APPDATA%\generate-product-video-prompt\api-key.dpapi`。
 - 创建任务固定参数：`size=1080x1920`、`duration=10`。
 - `images` 是最多 7 个公网 HTTPS 图片 URL，以英文逗号连接。
+- 创建任务前必须通过 `plan_video.py verify` 验证计划锁；提示词、图片内容、数量或顺序与计划锁不一致时不得提交。
 - 请求同时在 URL 查询参数 `key` 和请求头 `Authorization` 中携带密钥。
 
 ## 创建任务
@@ -22,7 +23,7 @@
 }
 ```
 
-只有业务响应 `code` 为 `200` 且 `data.id` 为非空字符串时才视为创建成功。取得 ID 后立即输出 `TASK_ID=<id>`。创建请求不得自动重试，因为响应丢失时重试可能创建第二个收费任务。
+`prompt` 必须是 `plan_video.py compile` 根据通过审片的结构化计划生成的文件内容；`images` 顺序必须与计划中的 `Image N` 和计划锁一致。只有业务响应 `code` 为 `200` 且 `data.id` 为非空字符串时才视为创建成功。取得 ID 后立即输出 `TASK_ID=<id>`。创建请求不得自动重试，因为响应丢失时重试可能创建第二个收费任务。
 
 ## 查询任务
 

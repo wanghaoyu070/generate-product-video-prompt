@@ -1,12 +1,16 @@
 # generate-product-video-prompt
 
-一个支持 macOS 和 Windows 的 Codex 商品视频 Skill：根据一张或多张同款商品参考图生成固定 10 秒中文电商音视频提示词，默认包含从 0 秒开始的连续背景音乐与同步自然音效；经人工确认后调用视频 API，检查成片音轨并下载到用户桌面。
+一个支持 macOS 和 Windows 的轻量 Agentic 商品视频导演 Skill：根据一张或多张同款商品参考图，依次完成商品档案、创意路由、导演方案、4～5 镜头分镜、制片检查和一致性审片，再编译为固定 10 秒中文电商音视频提示词；经人工确认后调用一次视频 API，检查成片音轨并下载到用户桌面。
 
 ## 功能
 
 - 支持服装、鞋履、箱包、饰品、数码产品和家居用品。
-- 根据多张同款商品图片联合还原外观与使用状态。
-- 生成严格覆盖 `0.0～10.0` 秒的 9:16 电商视频提示词。
+- 根据多张同款商品图片建立商品档案和稳定的 `Image N` 参考职责。
+- 自动选择模特展示、功能演示、细节蒙太奇或静物英雄片路线。
+- 先生成导演方案，再规划 4～5 个包含首帧、运动和尾帧的连续镜头。
+- 用 100 分制审片检查商品还原、可执行性、连续性、参考图、音频和平台安全；低于 85 分不允许进入收费生成。
+- 通过确定性脚本编译提示词并生成 `PLAN_ID`，将最新版提示词与图片内容、数量和顺序锁定。
+- 生成严格覆盖 `0.0～10.0` 秒的 9:16 电商视频提示词，不使用高频碎切模板。
 - 默认从 `0.0` 秒开始全程播放无人声轻节奏背景音乐，并为每个镜头配置同步自然音效。
 - 只有用户精确回复 `确认生成视频` 才会调用收费接口。
 - 使用 Cloudflare Quick Tunnel 临时提供本地参考图，任务结束后立即关闭。
@@ -24,6 +28,8 @@ skills/
     ├── agents/openai.yaml
     ├── references/
     └── scripts/
+        ├── plan_video.py
+        └── generate_video.py
 ```
 
 ## 安装
@@ -97,15 +103,15 @@ $env:WUYINKEJI_API_KEY = "your-api-key"
 ## 使用
 
 1. 在 Codex 中上传 1～7 张同一商品的参考图片。
-2. 调用 `$generate-product-video-prompt` 生成 10 秒音视频提示词；默认为“全程背景音乐＋同步自然音效＋无旁白”。
-3. 检查提示词；如需修改，先提出修改要求。
-4. 只有确认最新版提示词后，精确回复：
+2. 调用 `$generate-product-video-prompt`。Skill 会生成商品档案、创意路线、导演方案和 4～5 镜头分镜，完成内部审片后编译最终提示词。
+3. 检查“创意方案”“分镜摘要”和“最终提示词”；可以直接要求“只修改第 3 个镜头”“不要模特”“换成室内场景”或“调整音乐风格”。
+4. 每次修改都会产生新的 `PLAN_ID`，旧确认自动失效。只有确认最新版方案后，精确回复：
 
 ```text
 确认生成视频
 ```
 
-5. Skill 会提交图片和提示词、等待异步任务，将有效视频保存到桌面并输出音频 QA 结果。如果音轨过短、过静或前后音量突变，成片仍会保留，但 Skill 会明确提示。Windows 会通过 Known Folder API 识别 OneDrive 或被重定向的桌面位置。
+5. Skill 会先验证计划锁，再提交图片和编译提示词、等待异步任务，将有效视频保存到桌面并输出音频 QA 结果。如果音轨过短、过静或前后音量突变，成片仍会保留，但 Skill 会明确提示。Windows 会通过 Known Folder API 识别 OneDrive 或被重定向的桌面位置。
 
 首次预检可能因自动下载 `cloudflared` 多等待几十秒；之后会直接使用缓存。
 
@@ -124,6 +130,7 @@ macOS：
 
 ```bash
 python3 skills/generate-product-video-prompt/scripts/test_generate_video.py
+python3 skills/generate-product-video-prompt/scripts/test_plan_video.py
 python3 "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" \
   skills/generate-product-video-prompt
 ```
@@ -132,6 +139,7 @@ Windows PowerShell：
 
 ```powershell
 py -3 skills\generate-product-video-prompt\scripts\test_generate_video.py
+py -3 skills\generate-product-video-prompt\scripts\test_plan_video.py
 ```
 
 自动化测试使用本地模拟接口，不会创建真实视频任务或产生费用。GitHub Actions 会在 macOS 和 Windows 上同时运行测试。

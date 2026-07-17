@@ -528,6 +528,48 @@ def read_prompt(path_arg: str) -> str:
     return prompt
 
 
+def verify_plan_lock_file(lock_arg: str, prompt_arg: str, image_args: Sequence[str]) -> str:
+    plan_tool = Path(__file__).with_name("plan_video.py")
+    if not plan_tool.is_file():
+        raise VideoGenerationError(f"缺少计划校验脚本：{plan_tool}")
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(plan_tool),
+                "verify",
+                "--lock-file",
+                str(Path(lock_arg).expanduser().resolve()),
+                "--prompt-file",
+                str(Path(prompt_arg).expanduser().resolve()),
+                "--images",
+                *image_args,
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VideoGenerationError(f"无法验证商品视频计划锁：{exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "计划锁验证失败。"
+        if detail.startswith("ERROR="):
+            detail = detail.removeprefix("ERROR=")
+        raise VideoGenerationError(detail)
+    plan_id = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("PLAN_ID="):
+            plan_id = line.partition("=")[2].strip()
+    if not plan_id:
+        raise VideoGenerationError("计划锁验证成功但缺少 PLAN_ID。")
+    emit("PLAN_LOCK", "valid")
+    emit("PLAN_ID", plan_id)
+    return plan_id
+
+
 def append_query(url: str, params: dict[str, str]) -> str:
     separator = "&" if "?" in url else "?"
     return f"{url}{separator}{urlencode(params)}"
@@ -1268,6 +1310,7 @@ def execute(args: argparse.Namespace) -> Path:
     if args.confirmation != CONFIRMATION_PHRASE:
         raise VideoGenerationError(f"必须提供精确确认口令：{CONFIRMATION_PHRASE}")
     prompt = read_prompt(args.prompt_file)
+    verify_plan_lock_file(args.plan_lock, args.prompt_file, args.images)
     images, output_dir, api_key, cloudflared = run_preflight(args.images, args.output_dir)
     with temporary_public_images(images, cloudflared) as image_urls:
         task_id = submit_task(
@@ -1319,6 +1362,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     execute_parser = subparsers.add_parser("execute", help="确认后创建并监控视频任务")
     execute_parser.add_argument("--prompt-file", required=True)
+    execute_parser.add_argument("--plan-lock", required=True)
     execute_parser.add_argument("--images", nargs="+", required=True)
     execute_parser.add_argument("--confirmation", required=True)
     execute_parser.add_argument("--output-dir", default=str(default_output_dir()))

@@ -27,8 +27,13 @@ jobs:
       - name: Compile scripts
         run: >-
           python -m py_compile
+          skills/generate-product-video-prompt/scripts/plan_video.py
+          skills/generate-product-video-prompt/scripts/test_plan_video.py
           skills/generate-product-video-prompt/scripts/generate_video.py
           skills/generate-product-video-prompt/scripts/test_generate_video.py
 
-      - name: Run unit tests
+      - name: Run generation tests
         run: python skills/generate-product-video-prompt/scripts/test_generate_video.py
+
+      - name: Run planning tests
+        run: python skills/generate-product-video-prompt/scripts/test_plan_video.py

@@ -35,6 +35,7 @@ description: 根据用户上传的一张或多张同一商品参考图片，使�
    - 生成 4～5 个连续镜头，每镜头不少于 1.2 秒，总计严格覆盖 0.0～10.0 秒；
    - 每镜头写明目的、参考图、静态首帧、主体与镜头运动、静态尾帧、机位、转场、音乐、音效和约束；
    - 审片评分达到 85 分且没有阻断问题。未通过时内部修订，最多两轮。
+   - 生成 `delivery_brief`：完整计划继续用于审片，API 执行版只保留商品锚点、场景、4～5 条紧凑镜头指令、声音和核心限制。
 4. 将完整计划写入系统临时目录中的 UTF-8 JSON 文件。不得把 API Key 写入计划、提示词、日志或回复。
 5. 运行确定性编译器，不得手工绕过或修改编译结果：
 
@@ -47,8 +48,8 @@ python3 "$HOME/.codex/skills/generate-product-video-prompt/scripts/plan_video.py
 ```
 
 Windows 使用 `py -3` 和 Windows 临时目录。编译失败时按错误修改结构化计划并重新审片，不得调用收费接口。
-6. 原样读取编译器生成的最终提示词，向用户展示：
-   - `创意方案`：路线、核心目标、场景、视觉推进、声音方向、计划评分和 `PLAN_ID`；
+6. 检查编译器输出的 `PROMPT_CHARS`、`PROMPT_QA` 和 `PROMPT_BUDGET`。提示词硬上限为 2400 字符，建议 1200～2200；超限时压缩 `delivery_brief` 后重新编译，不得截断或手改结果。原样向用户展示：
+   - `创意方案`：路线、核心目标、场景、视觉推进、声音方向、计划评分、`PLAN_ID` 和 `PROMPT_CHARS`；
    - `分镜摘要`：按时间列出 4～5 个镜头的目的、关键动作与主要参考图；
    - `最终提示词`：编译器生成的一整段提示词，不手工改写。
 7. 最后另起一段固定输出：`若创意方案、分镜和提示词均已确认，请回复“确认生成视频”。该操作将调用收费接口。`
@@ -82,9 +83,9 @@ py -3 "$HOME\.codex\skills\generate-product-video-prompt\scripts\generate_video.
   --confirmation 确认生成视频
 ```
 
-7. 运行期间关注 `PLAN_ID=`、`TASK_ID=`、`STATUS=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
+7. 运行期间关注 `PROMPT_CHARS=`、`PLAN_ID=`、`TASK_ID=`、`STATUS=`、`FAILURE_STAGE=`、`PROVIDER_CREATED_AT=`、`PROVIDER_UPDATED_AT=`、`AUDIO_TRACK=`、`AUDIO_QA=`、`AUDIO_WARNING=` 与 `OUTPUT_PATH=`。异步等待时至少每 60 秒提供一次简短进度更新。
 8. 成功后报告桌面成片路径。`AUDIO_QA=warning` 时报告具体音轨异常；`AUDIO_QA=skipped` 时说明只完成基础检查。音频异常不得删除成片、修改原音轨或自动重新生成。
-9. 失败或超时时报告任务 ID 和错误，不得重新提交。成功、失败或中断后关闭图片隧道并清理临时计划、提示词、计划锁和暂存图片。
+9. 失败或超时时报告任务 ID、错误、失败阶段和供应商时间字段，不得重新提交。成功、失败或中断后关闭图片隧道并清理临时计划、提示词、计划锁和暂存图片。
 
 ## 恢复已有任务
 

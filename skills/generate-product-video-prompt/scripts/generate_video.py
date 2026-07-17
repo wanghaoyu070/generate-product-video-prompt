@@ -37,6 +37,7 @@ WINDOWS_SECRET_DIR = "generate-product-video-prompt"
 WINDOWS_SECRET_FILE = "api-key.dpapi"
 CONFIRMATION_PHRASE = "确认生成视频"
 PROMPT_PREFIX = "请严格基于本次上传的商品参考图片进行视频生成。"
+MAX_PROMPT_CHARS = 2400
 MAX_IMAGES = 7
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
@@ -525,6 +526,11 @@ def read_prompt(path_arg: str) -> str:
         raise VideoGenerationError("提示词不能为空。")
     if not prompt.startswith(PROMPT_PREFIX):
         raise VideoGenerationError(f"提示词必须以固定开头 {PROMPT_PREFIX!r} 开始。")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise VideoGenerationError(
+            f"提示词为 {len(prompt)} 个字符，超过执行安全上限 {MAX_PROMPT_CHARS}；"
+            "请用新版 plan_video.py 重新编译并确认。"
+        )
     return prompt
 
 
@@ -716,6 +722,14 @@ def poll_task(
         if status == 2:
             return response
         if status == 3:
+            emit("FAILURE_STAGE", "provider-generation")
+            for field, output_name in (
+                ("created_at", "PROVIDER_CREATED_AT"),
+                ("updated_at", "PROVIDER_UPDATED_AT"),
+            ):
+                value = data.get(field)
+                if value is not None and str(value).strip():
+                    emit(output_name, str(value).strip())
             message = str(data.get("message") or response.get("msg") or "生成失败")
             raise VideoGenerationError(f"视频任务失败：{message}；TASK_ID={task_id}")
         if status not in (0, 1):
@@ -1310,6 +1324,7 @@ def execute(args: argparse.Namespace) -> Path:
     if args.confirmation != CONFIRMATION_PHRASE:
         raise VideoGenerationError(f"必须提供精确确认口令：{CONFIRMATION_PHRASE}")
     prompt = read_prompt(args.prompt_file)
+    emit("PROMPT_CHARS", len(prompt))
     verify_plan_lock_file(args.plan_lock, args.prompt_file, args.images)
     images, output_dir, api_key, cloudflared = run_preflight(args.images, args.output_dir)
     with temporary_public_images(images, cloudflared) as image_urls:

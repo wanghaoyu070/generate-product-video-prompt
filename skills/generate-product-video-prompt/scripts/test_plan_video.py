@@ -19,7 +19,7 @@ SPEC.loader.exec_module(pv)
 def sample_plan(image_count: int = 2) -> dict:
     boundaries = ((0.0, 1.5), (1.5, 3.5), (3.5, 5.5), (5.5, 8.0), (8.0, 10.0))
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "product_bible": {
             "category": "宽松短袖T恤",
             "canonical_features": ["黑白两色", "宽松落肩版型", "胸前灰黑色哥特字母图案"],
@@ -66,6 +66,30 @@ def sample_plan(image_count: int = 2) -> dict:
             }
             for index, (start, end) in enumerate(boundaries, start=1)
         ],
+        "delivery_brief": {
+            "product_anchor": (
+                "同一件宽松落肩短袖T恤，只使用参考图中可确认的黑白配色、正面轮廓与胸前灰黑哥特字母图案，"
+                "保持领口、袖型、衣长、图案位置和真实布料质感"
+            ),
+            "scene_style": "同一干净城市街头，自然日光写实摄影，画面简洁，中性色调，人物与商品清晰可辨",
+            "audio_style": "无歌词现代轻节奏音乐连续铺底，脚步和布料声轻量同步",
+            "shot_instructions": [
+                {
+                    "shot_id": index,
+                    "instruction": (
+                        "首帧：同一模特在画面中央稳定站立，商品轮廓与胸前图案清晰；"
+                        "动作：模特自然走动并轻微转身，镜头平稳跟随；"
+                        "尾帧：模特停稳，衣服完整且图案无遮挡，商品颜色、版型、图案和人物身份不变，结束构图与下一镜头连续，光线、色调和空间方向保持统一"
+                    ),
+                    "audio_cue": "脚步声与轻微布料摩擦声同步",
+                }
+                for index in range(1, 6)
+            ],
+            "global_constraints": (
+                "不得改色、换款、改写图案或文字；不得换脸、换装、穿模、肢体崩坏、商品悬浮、闪烁或漂移；"
+                "不得生成价格、平台UI、字幕、购买按钮或额外水印；不使用粒子、液化和强闪光遮挡商品"
+            ),
+        },
         "global_negative_constraints": [
             "不得改变商品颜色",
             "不得改变图案或文字",
@@ -121,14 +145,42 @@ class PlanVideoTests(unittest.TestCase):
         pv.validate_plan(plan, 2)
         prompt = pv.compile_prompt(plan)
         self.assertTrue(prompt.startswith(pv.PROMPT_PREFIX))
-        self.assertIn("参考图职责：Image 1", prompt)
-        self.assertIn("开始画面：", prompt)
-        self.assertIn("画面与主体运动：", prompt)
-        self.assertIn("结束画面：", prompt)
+        self.assertIn("参考图按 Image 编号", prompt)
+        self.assertIn("首帧：", prompt)
+        self.assertIn("动作：", prompt)
+        self.assertIn("尾帧：", prompt)
         self.assertIn("0.0～1.5 秒", prompt)
         self.assertIn("8.0～10.0 秒", prompt)
-        self.assertIn("背景音乐必须从 0.0 秒立即开始", prompt)
+        self.assertIn("背景音乐从 0.0 秒立即开始", prompt)
+        self.assertLessEqual(len(prompt), pv.MAX_PROMPT_CHARS)
+        self.assertGreaterEqual(len(prompt), pv.MIN_PROMPT_CHARS)
+        self.assertNotIn("商品唯一事实：", prompt)
+        self.assertNotIn("不可确认且不得虚构", prompt)
         self.assertNotIn("\n", prompt)
+
+    def test_delivery_brief_enforces_compact_execution_fields(self) -> None:
+        plan = sample_plan()
+        plan["delivery_brief"]["product_anchor"] = "商品" * 111
+        with self.assertRaisesRegex(pv.PlanValidationError, "product_anchor.*220"):
+            pv.validate_plan(plan, 2)
+
+        plan = sample_plan()
+        plan["delivery_brief"]["shot_instructions"][0]["instruction"] = "简短指令"
+        with self.assertRaisesRegex(pv.PlanValidationError, "至少需要 40"):
+            pv.validate_plan(plan, 2)
+
+    def test_api_prompt_hard_limit_cannot_be_bypassed(self) -> None:
+        plan = sample_plan()
+        plan["delivery_brief"]["shot_instructions"] = [
+            {
+                "shot_id": index,
+                "instruction": "首帧：" + "商品稳定" * 15 + "；动作：" + "镜头平移" * 15 + "；尾帧：" + "商品清晰" * 15,
+                "audio_cue": "布料声同步",
+            }
+            for index in range(1, 6)
+        ]
+        with self.assertRaisesRegex(pv.PlanValidationError, "instruction.*190"):
+            pv.validate_plan(plan, 2)
 
     def test_timeline_gap_and_too_many_shots_fail(self) -> None:
         plan = sample_plan()
@@ -173,6 +225,7 @@ class PlanVideoTests(unittest.TestCase):
             pv.verify_lock(self.lock_path, self.prompt_path, [str(path) for path in self.images]),
             result["plan_id"],
         )
+        self.assertEqual(result["prompt_chars"], len(self.prompt_path.read_text(encoding="utf-8")))
         self.prompt_path.write_text(self.prompt_path.read_text(encoding="utf-8") + "已修改", encoding="utf-8")
         with self.assertRaisesRegex(pv.PlanValidationError, "旧确认已失效"):
             pv.verify_lock(self.lock_path, self.prompt_path, [str(path) for path in self.images])

@@ -144,6 +144,13 @@ class GenerateVideoTests(unittest.TestCase):
         with self.assertRaisesRegex(gv.VideoGenerationError, "固定开头"):
             gv.read_prompt(str(prompt))
 
+        prompt.write_text(
+            gv.PROMPT_PREFIX + "商品镜头" * gv.MAX_PROMPT_CHARS,
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gv.VideoGenerationError, "超过执行安全上限"):
+            gv.read_prompt(str(prompt))
+
     def test_prompt_spec_requires_dynamic_agentic_storyboard(self) -> None:
         spec = PROMPT_SPEC_PATH.read_text(encoding="utf-8")
         self.assertIn("背景音乐必须从 0.0 秒立即开始", spec)
@@ -417,16 +424,29 @@ class GenerateVideoTests(unittest.TestCase):
 
     def test_poll_reports_failed_task(self) -> None:
         self.state["detail_responses"] = [
-            {"code": 200, "msg": "成功", "data": {"status": 3, "message": "model failed"}}
+            {
+                "code": 200,
+                "msg": "成功",
+                "data": {
+                    "status": 3,
+                    "message": "model failed",
+                    "created_at": "2026-07-17 09:18:47",
+                    "updated_at": "2026-07-17 09:20:55",
+                },
+            }
         ]
-        with self.assertRaisesRegex(gv.VideoGenerationError, "model failed"):
-            gv.poll_task(
-                api_key="test-key",
-                task_id="video_test",
-                detail_url=f"{self.base_url}/detail",
-                poll_interval=0.01,
-                timeout=1,
-            )
+        with mock.patch.object(gv, "emit") as emit:
+            with self.assertRaisesRegex(gv.VideoGenerationError, "model failed"):
+                gv.poll_task(
+                    api_key="test-key",
+                    task_id="video_test",
+                    detail_url=f"{self.base_url}/detail",
+                    poll_interval=0.01,
+                    timeout=1,
+                )
+        emit.assert_any_call("FAILURE_STAGE", "provider-generation")
+        emit.assert_any_call("PROVIDER_CREATED_AT", "2026-07-17 09:18:47")
+        emit.assert_any_call("PROVIDER_UPDATED_AT", "2026-07-17 09:20:55")
 
     def test_poll_timeout_preserves_task_id(self) -> None:
         self.state["detail_responses"] = [{"code": 200, "msg": "成功", "data": {"status": 1}}]

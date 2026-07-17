@@ -14,8 +14,12 @@ import tempfile
 from typing import Any, Sequence
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PROMPT_PREFIX = "请严格基于本次上传的商品参考图片进行视频生成。"
+MIN_PROMPT_CHARS = 800
+RECOMMENDED_MIN_PROMPT_CHARS = 1200
+TARGET_PROMPT_CHARS = 2200
+MAX_PROMPT_CHARS = 2400
 CREATIVE_ROUTES = {
     "wearable_showcase",
     "functional_demo",
@@ -79,6 +83,22 @@ def _text(value: object, path: str, errors: list[str]) -> str:
         errors.append(f"{path} 必须是非空文本")
         return ""
     return value.strip()
+
+
+def _bounded_text(
+    value: object,
+    path: str,
+    errors: list[str],
+    *,
+    minimum: int,
+    maximum: int,
+) -> str:
+    text = _text(value, path, errors)
+    if text and len(text) < minimum:
+        errors.append(f"{path} 至少需要 {minimum} 个字符")
+    if text and len(text) > maximum:
+        errors.append(f"{path} 不得超过 {maximum} 个字符")
+    return text
 
 
 def _text_list(value: object, path: str, errors: list[str], minimum: int = 1) -> list[str]:
@@ -202,6 +222,69 @@ def validate_plan(plan: dict[str, Any], image_count: int) -> None:
     if shots and abs(previous_end - 10.0) > 0.001:
         errors.append("最后一个镜头必须准确结束于 10.0 秒")
 
+    delivery = plan.get("delivery_brief")
+    if not isinstance(delivery, dict):
+        errors.append("delivery_brief 必须是对象")
+        delivery = {}
+    _bounded_text(
+        delivery.get("product_anchor"),
+        "delivery_brief.product_anchor",
+        errors,
+        minimum=60,
+        maximum=220,
+    )
+    _bounded_text(
+        delivery.get("scene_style"),
+        "delivery_brief.scene_style",
+        errors,
+        minimum=25,
+        maximum=120,
+    )
+    _bounded_text(
+        delivery.get("audio_style"),
+        "delivery_brief.audio_style",
+        errors,
+        minimum=20,
+        maximum=80,
+    )
+    _bounded_text(
+        delivery.get("global_constraints"),
+        "delivery_brief.global_constraints",
+        errors,
+        minimum=60,
+        maximum=240,
+    )
+    delivery_shots = delivery.get("shot_instructions")
+    if not isinstance(delivery_shots, list):
+        errors.append("delivery_brief.shot_instructions 必须是数组")
+        delivery_shots = []
+    if len(delivery_shots) != len(shots):
+        errors.append("delivery_brief.shot_instructions 必须与 shots 一一对应")
+    for index, item in enumerate(delivery_shots):
+        path = f"delivery_brief.shot_instructions[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{path} 必须是对象")
+            continue
+        if item.get("shot_id") != index + 1:
+            errors.append(f"{path}.shot_id 必须从 1 连续编号")
+        instruction = _bounded_text(
+            item.get("instruction"),
+            f"{path}.instruction",
+            errors,
+            minimum=40,
+            maximum=190,
+        )
+        for marker in ("首帧", "动作", "尾帧"):
+            if instruction and marker not in instruction:
+                errors.append(f"{path}.instruction 必须包含“{marker}”")
+        _bounded_text(
+            item.get("audio_cue"),
+            f"{path}.audio_cue",
+            errors,
+            minimum=4,
+            maximum=45,
+        )
+
     _text_list(plan.get("global_negative_constraints"), "global_negative_constraints", errors, 5)
 
     review = plan.get("quality_review")
@@ -248,13 +331,7 @@ def _join(items: Sequence[str]) -> str:
 
 
 def compile_prompt(plan: dict[str, Any]) -> str:
-    product = plan["product_bible"]
-    director = plan["director_brief"]
-    manifest = "；".join(
-        f"Image {item['image_index']} 负责{item['role']}，用于确认{item['evidence']}"
-        for item in product["image_manifest"]
-    )
-    uncertain = _join(product.get("uncertain_features", [])) or "无"
+    delivery = plan["delivery_brief"]
     if plan["creative_route"] == "hero_product":
         continuity_rule = (
             "所有镜头必须保持同一商品实体、同一材质、同一颜色版本和连续空间逻辑；"
@@ -268,37 +345,41 @@ def compile_prompt(plan: dict[str, Any]) -> str:
     segments = [
         PROMPT_PREFIX,
         "生成一支严格 10.0 秒、9:16 竖屏、1080×1920、30fps、写实摄影质感的商品视频",
-        f"参考图职责：{manifest}",
-        f"商品唯一事实：{_join(product['canonical_features'])}",
-        f"全程不可改变：{_join(product['immutable_constraints'])}",
-        f"不可确认且不得虚构的信息：{uncertain}",
-        (
-            f"创意路线为 {plan['creative_route']}，目标是{director['objective']}，面向{director['audience']}；"
-            f"开场钩子为{director['hook']}，场景为{director['scene']}，视觉风格为{director['visual_style']}，"
-            f"节奏为{director['pacing']}，视觉推进为{director['visual_arc']}，结尾为{director['closing']}"
-        ),
+        "参考图按 Image 编号联合还原同一商品，不做轮播、拼贴或画中画",
+        f"商品锚点：{delivery['product_anchor']}",
+        f"场景与风格：{delivery['scene_style']}",
     ]
-    for shot in plan["shots"]:
+    for shot, compact in zip(plan["shots"], delivery["shot_instructions"]):
         refs = "、".join(f"Image {index}" for index in shot["reference_images"])
+        instruction = compact["instruction"].strip().rstrip("。；")
+        audio_cue = compact["audio_cue"].strip().rstrip("。；")
         segments.append(
-            f"{shot['start']:.1f}～{shot['end']:.1f} 秒为镜头 {shot['shot_id']}，"
-            f"镜头目的：{shot['purpose']}；开始画面：{shot['start_frame']}；"
-            f"画面与主体运动：{shot['motion']}；结束画面：{shot['end_frame']}；"
-            f"景别、机位与运镜：{shot['camera']}；转场：{shot['transition']}；"
-            f"本镜头只依据{refs}确认对应商品细节；声音：{shot['audio']['music']}，{shot['audio']['sfx']}；"
-            f"镜头约束：{_join(shot['constraints'])}"
+            f"{shot['start']:.1f}～{shot['end']:.1f} 秒（{refs}）：{instruction}；"
+            f"同步音效：{audio_cue}"
         )
     segments.extend(
         [
             (
-                f"全片声音设计：{director['audio_arc']}；除非计划明确要求静音，否则背景音乐必须从 0.0 秒立即开始并连续覆盖至 10.0 秒，"
-                "无歌词、无人声、无可识别版权旋律，音量稳定，音效与动作同步且不遮盖商品展示，首尾自然衔接"
+                f"全片声音：{delivery['audio_style'].strip().rstrip('。；')}；"
+                "背景音乐从 0.0 秒立即开始并稳定连续到 10.0 秒，"
+                "无歌词、无人声、无可识别版权旋律，音效轻量同步，首尾可循环"
             ),
-            f"全局禁止：{_join(plan['global_negative_constraints'])}",
+            f"硬性限制：{delivery['global_constraints']}",
             continuity_rule,
         ]
     )
-    return "。".join(segment.strip().rstrip("。") for segment in segments if segment.strip()) + "。"
+    prompt = "。".join(segment.strip().rstrip("。") for segment in segments if segment.strip()) + "。"
+    if len(prompt) < MIN_PROMPT_CHARS:
+        raise PlanValidationError(
+            f"API 提示词仅 {len(prompt)} 个字符，少于安全下限 {MIN_PROMPT_CHARS}；"
+            "请补足商品锚点或镜头执行指令。"
+        )
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise PlanValidationError(
+            f"API 提示词为 {len(prompt)} 个字符，超过硬上限 {MAX_PROMPT_CHARS}；"
+            "请继续压缩 delivery_brief，不得截断或绕过编译器。"
+        )
+    return prompt
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -377,7 +458,12 @@ def compile_artifacts(
     resolved_lock = Path(lock_path).expanduser().resolve()
     _atomic_write(resolved_prompt, prompt_bytes)
     _atomic_write(resolved_lock, json.dumps(lock, ensure_ascii=False, indent=2).encode("utf-8"))
-    return {"plan_id": plan_id, "prompt_path": resolved_prompt, "lock_path": resolved_lock}
+    return {
+        "plan_id": plan_id,
+        "prompt_path": resolved_prompt,
+        "lock_path": resolved_lock,
+        "prompt_chars": len(prompt),
+    }
 
 
 def verify_lock(lock_path: str | Path, prompt_path: str | Path, image_args: Sequence[str]) -> str:
@@ -436,6 +522,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = compile_artifacts(args.plan_file, args.images, args.prompt_file, args.lock_file)
             emit("PLAN_QA", "pass")
             emit("PLAN_ID", result["plan_id"])
+            emit("PROMPT_CHARS", result["prompt_chars"])
+            prompt_chars = int(result["prompt_chars"])
+            emit("PROMPT_QA", "pass" if prompt_chars >= RECOMMENDED_MIN_PROMPT_CHARS else "warning")
+            if prompt_chars < RECOMMENDED_MIN_PROMPT_CHARS:
+                emit(
+                    "PROMPT_WARNING",
+                    f"提示词少于建议下限 {RECOMMENDED_MIN_PROMPT_CHARS}，请确认商品锚点和镜头指令已足够具体",
+                )
+            emit(
+                "PROMPT_BUDGET",
+                f"{MIN_PROMPT_CHARS} min, {RECOMMENDED_MIN_PROMPT_CHARS}-{TARGET_PROMPT_CHARS} target, {MAX_PROMPT_CHARS} max",
+            )
             emit("PROMPT_PATH", result["prompt_path"])
             emit("PLAN_LOCK", result["lock_path"])
         elif args.command == "verify":

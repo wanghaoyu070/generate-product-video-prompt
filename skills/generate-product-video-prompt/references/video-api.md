@@ -8,6 +8,7 @@
 - 创建任务固定参数：`size=1080x1920`、`duration=10`。
 - `images` 是最多 7 个公网 HTTPS 图片 URL，以英文逗号连接。
 - 创建任务前必须通过 `plan_video.py verify` 验证计划锁；提示词、图片内容、数量或顺序与计划锁不一致时不得提交。
+- API 提示词必须由 schema v2 计划的 `delivery_brief` 编译，不得超过 2400 字符；`generate_video.py` 在收费提交前会再次拒绝超限文本。
 - 请求同时在 URL 查询参数 `key` 和请求头 `Authorization` 中携带密钥。
 
 ## 创建任务
@@ -23,7 +24,7 @@
 }
 ```
 
-`prompt` 必须是 `plan_video.py compile` 根据通过审片的结构化计划生成的文件内容；`images` 顺序必须与计划中的 `Image N` 和计划锁一致。只有业务响应 `code` 为 `200` 且 `data.id` 为非空字符串时才视为创建成功。取得 ID 后立即输出 `TASK_ID=<id>`。创建请求不得自动重试，因为响应丢失时重试可能创建第二个收费任务。
+`prompt` 必须是 `plan_video.py compile` 根据通过审片的结构化计划生成的紧凑文件内容；`images` 顺序必须与计划中的 `Image N` 和计划锁一致。执行时输出 `PROMPT_CHARS`。只有业务响应 `code` 为 `200` 且 `data.id` 为非空字符串时才视为创建成功。取得 ID 后立即输出 `TASK_ID=<id>`。创建请求不得自动重试，因为响应丢失时重试可能创建第二个收费任务。
 
 ## 查询任务
 
@@ -33,6 +34,8 @@
 - `1`：生成中；继续等待。
 - `2`：成功；提取结果中的视频 URL。
 - `3`：失败；输出 `data.message` 并停止。
+
+任务进入 `3` 时额外输出 `FAILURE_STAGE=provider-generation`；供应商返回时间字段时，同时输出 `PROVIDER_CREATED_AT` 和 `PROVIDER_UPDATED_AT`，便于携带任务 ID 查询上游日志。
 
 默认每 5 秒查询一次，最长等待 30 分钟。查询网络错误可以有限重试，但不得因此重新创建任务。
 
